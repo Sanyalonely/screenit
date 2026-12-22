@@ -1,7 +1,7 @@
 """INTEGRATION: auth lifecycle and per-user isolation against the real PostgreSQL.
 
 In-process FastAPI TestClient (own event loop + pool; the engineer's backend on
-:8002 is never used). Every user here is created by make_user and torn down by
+:8000 is never used). Every user here is created by make_user and torn down by
 exact id.
 """
 from __future__ import annotations

@@ -2,7 +2,7 @@
 
 Rules enforced here:
 - Real PostgreSQL from C:/project-env/.env (never TestClient-over-sqlite, never the
-  engineer's backend on :8002). HTTP is in-process via fastapi.testclient.
+  engineer's backend on :8000). HTTP is in-process via fastapi.testclient.
 - All runtime artifacts (uploads, caches) live OUTSIDE C:\\project.
 - Every test user is registered with a run-nonce email and torn down by exact ids;
   the demo user and any foreign rows are never touched.
