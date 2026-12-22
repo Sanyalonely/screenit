@@ -1,0 +1,335 @@
+"""Actor/LLM variation contracts, real PostgreSQL, and fully mocked external I/O."""
+from copy import deepcopy
+import json
+import logging
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from config import Settings, settings
+from services import ai_service, scraper
+from test_real_calls import actor_item
+from test_real_pipeline import upload
+from test_review_fixes import real_transports, search, compare_similar
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("has_file", [False, None, True])
+@pytest.mark.parametrize("text", [False, True])
+@pytest.mark.parametrize("stubs", [False, True])
+def test_can_save_without_file_decision_table(monkeypatch, has_file, text, stubs):
+    item = {"speciality": "Python"} if text else {}
+    if has_file is not None:
+        item["hasFile"] = has_file
+    monkeypatch.setattr(settings, "use_stubs", stubs)
+    assert scraper.can_save_without_file(item) is (has_file is False or (not stubs and text))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("item", [None, [], 1, {}])
+def test_can_save_without_file_invalid_items(monkeypatch, item):
+    monkeypatch.setattr(settings, "use_stubs", False)
+    assert scraper.can_save_without_file(item) is False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("value, expected", [
+    ("none", "none"), ("NONE", "none"), ("Strict", "strict"), ("bogus", "lax"), ("", "lax"),
+])
+def test_settings_session_cookie_samesite_falls_back_to_lax(monkeypatch, value, expected):
+    monkeypatch.setenv("SESSION_COOKIE_SAMESITE", value)
+    assert Settings().session_cookie_samesite == expected
+
+
+@pytest.mark.unit
+def test_settings_cors_origins_merge_frontend_url_alias(monkeypatch):
+    monkeypatch.setenv("CORS_ORIGINS", "http://localhost:5173,")
+    monkeypatch.delenv("FRONTEND-URL", raising=False)
+    monkeypatch.delenv("FRONTEND_URL", raising=False)
+    assert Settings().cors_origins == ["http://localhost:5173"]
+    monkeypatch.setenv("FRONTEND-URL", "https://app.example.test/")
+    assert Settings().cors_origins == ["http://localhost:5173", "https://app.example.test"]
+    monkeypatch.setenv("FRONTEND-URL", "http://localhost:5173")   # duplicate collapses
+    assert Settings().cors_origins == ["http://localhost:5173"]
+    monkeypatch.delenv("FRONTEND-URL")
+    monkeypatch.setenv("FRONTEND_URL", "https://alt.example.test")  # underscore alias also works
+    assert Settings().cors_origins == ["http://localhost:5173", "https://alt.example.test"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("name, attribute", [("APIFY_CV_INPUT", "apify_cv_input"),
+                                             ("APIFY_VACANCY_INPUT", "apify_vacancy_input")])
+@pytest.mark.parametrize("value", ["", "{", "[]", "null", "42", "true"])
+def test_actor_input_invalid_overrides_are_empty(monkeypatch, name, attribute, value):
+    monkeypatch.setenv(name, value)
+    assert getattr(Settings(), attribute) == {}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["cv", "vacancy"])
+async def test_actor_input_shallow_override(monkeypatch, kind):
+    name = "APIFY_CV_INPUT" if kind == "cv" else "APIFY_VACANCY_INPUT"
+    attribute = "apify_cv_input" if kind == "cv" else "apify_vacancy_input"
+    override = {"limit": 3, "maxItems": 4, "options": {"city": "Київ"}}
+    monkeypatch.setenv(name, json.dumps(override))
+    monkeypatch.setattr(settings, attribute, getattr(Settings(), attribute))
+    monkeypatch.setattr(settings, "use_stubs", False)
+    monkeypatch.setattr(settings, "apify_cv_actor" if kind == "cv" else "apify_vacancy_actor", "test-only-actor")
+    transport = MagicMock(return_value=[])
+    monkeypatch.setattr(scraper, "_real_run_actor", transport)
+    if kind == "cv":
+        await scraper.search_resumes(["python", "docker"], max_results=2)
+        expected = {"search": "python docker", **override}
+    else:
+        await scraper.search_vacancies("python", max_results=2)
+        expected = {"query": "python", **override}
+    transport.assert_called_once_with("test-only-actor", expected)
+    assert getattr(settings, attribute) == override
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["cv", "vacancy"])
+async def test_actor_overrides_do_not_change_stubs(monkeypatch, kind):
+    monkeypatch.setattr(settings, "use_stubs", True)
+    monkeypatch.setattr(settings, "apify_cv_input", {"limit": 1})
+    monkeypatch.setattr(settings, "apify_vacancy_input", {"limit": 1})
+    transport = MagicMock(side_effect=AssertionError("Stub cannot run actor"))
+    monkeypatch.setattr(scraper, "_real_run_actor", transport)
+    items = (await scraper.search_resumes(["python"], max_results=2) if kind == "cv"
+             else await scraper.search_vacancies("python", max_results=2))
+    assert len(items) == 2
+    transport.assert_not_called()
+
+
+def completion(content, reason="stop"):
+    return {"choices": [{"finish_reason": reason, "message": {"content": content}}]}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("wrapper", ["%s", "```json\n%s\n```", "Ось результат:\n%s\nДякую.",
+                                     "Пояснення перед відповіддю\n```json\n%s\n```\nКінець"])
+def test_llm_wrapped_json_success(wrapper):
+    raw = json.dumps({"match_score": "120", "ai_summary": " Огляд {Python} "})
+    assert ai_service.parse_completion(completion(wrapper % raw)) == {
+        "match_score": 100, "ai_summary": "Огляд {Python}", "matched": [], "missing": [],
+    }
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("raw, message", [
+    ("garbage", "некоректний JSON"),
+    ("prefix {not json} suffix", "некоректний JSON"),
+    ('prefix {"match_score":1} {"match_score":2}', "некоректний JSON"),
+    ('prefix {"match_score":true,"ai_summary":"Огляд"}', "некоректну оцінку"),
+    ('prefix {"match_score":42,"ai_summary":null}', "коректного огляду"),
+])
+def test_llm_wrapped_json_keeps_validation(raw, message):
+    with pytest.raises(ai_service.ServiceError, match=message):
+        ai_service.parse_completion(completion(raw))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("reason", ["length", "content_filter"])
+def test_llm_wrapped_json_still_rejects_incomplete(reason):
+    with pytest.raises(ai_service.ServiceError, match="незавершену"):
+        ai_service.parse_completion(completion('prefix {"match_score":42,"ai_summary":"Огляд"}', reason))
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("kind", ["similar", "vacancy"])
+@pytest.mark.parametrize("has_file", [None, True])
+@pytest.mark.parametrize("hash_source", ["actor", "fallback"])
+def test_real_actor_degrades_to_text_and_dedups(api, make_user, db, monkeypatch, caplog, kind, has_file, hash_source):
+    user = make_user(f"degrade-{kind}-{has_file}-{hash_source}")
+    reference = upload(api, user, vacancy=kind == "vacancy")
+    item = actor_item()
+    if has_file is None:
+        item.pop("hasFile")
+    else:
+        item["hasFile"] = has_file
+    if hash_source == "fallback":
+        item.pop("contentHash")
+    duplicate = deepcopy(item)
+    duplicate["resumeId"] += 1
+    _, llm = real_transports(monkeypatch, [[item], [duplicate]])
+    download = AsyncMock(side_effect=AssertionError("Structured real items cannot download"))
+    monkeypatch.setattr(scraper, "get_resume_file", download)
+    caplog.set_level(logging.INFO, logger="main")
+
+    first = search(api, user, reference, kind)
+    result = first["created"][0] if kind == "similar" else first["queue"][0]["candidate"]
+    assert result["resume_file_hash"] is result["resume_file_url"] is None
+    assert "Наявність авто" in result["resume_text"]
+    compare_similar(api, user, reference, result, kind)
+    second = search(api, user, reference, kind)
+    if kind == "similar":
+        assert not second["created"] and len(second["skipped"]) == 1
+    else:
+        assert not second["queue"]
+    assert llm.call_count == 1
+    assert db.fetchval("SELECT count(*) FROM candidates WHERE user_id=$1 AND source='api'", user["id"]) == 1
+    download.assert_not_called()
+    assert "saved=1 dup=0 failed=0 reasons={}" in caplog.text
+    assert "saved=0 dup=1 failed=0 reasons={}" in caplog.text
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("kind", ["similar", "vacancy"])
+@pytest.mark.parametrize("has_file", [None, False, True])
+def test_real_actor_without_file_or_text_is_explicit_failure(api, make_user, db, monkeypatch, caplog, kind, has_file):
+    user = make_user(f"no-text-{kind}-{has_file}")
+    reference = upload(api, user, vacancy=kind == "vacancy")
+    item = {"resumeId": 22714760}
+    if has_file is not None:
+        item["hasFile"] = has_file
+    _, llm = real_transports(monkeypatch, [[item]])
+    download = AsyncMock(side_effect=AssertionError("No verified real file contract"))
+    monkeypatch.setattr(scraper, "get_resume_file", download)
+    caplog.set_level(logging.INFO, logger="main")
+    path = (f"/api/resumes/{reference['id']}/similar-search" if kind == "similar"
+            else f"/api/vacancies/{reference['id']}/resume-search")
+    response = api(user).post(path)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert len(body["failed"]) == 1 and "немає файлу і немає тексту" in body["failed"][0]["detail"]
+    assert "reason=no_file_no_text" in caplog.text
+    assert "failed=1 reasons={'no_file_no_text': 1}" in caplog.text
+    assert db.fetchval("SELECT count(*) FROM candidates WHERE user_id=$1 AND source='api'", user["id"]) == 0
+    download.assert_not_called()
+    llm.assert_not_called()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("kind", ["similar", "vacancy"])
+@pytest.mark.parametrize("item", [None, {}])
+def test_bad_real_actor_items_are_logged(api, make_user, monkeypatch, caplog, kind, item):
+    user = make_user(f"bad-item-{kind}")
+    reference = upload(api, user, vacancy=kind == "vacancy")
+    real_transports(monkeypatch, [[item]])
+    caplog.set_level(logging.INFO, logger="main")
+    path = (f"/api/resumes/{reference['id']}/similar-search" if kind == "similar"
+            else f"/api/vacancies/{reference['id']}/resume-search")
+    response = api(user).post(path)
+    assert response.status_code == 200 and len(response.json()["failed"]) == 1
+    assert "reason=bad_item" in caplog.text and "failed=1 reasons={'bad_item': 1}" in caplog.text
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("kind", ["similar", "vacancy"])
+@pytest.mark.parametrize("reason", ["file_unavailable", "bad_pdf", "extract_failed", "save_failed"])
+def test_search_failure_diagnostics_hide_exception_details(api, make_user, monkeypatch, caplog, kind, reason):
+    import main
+    user = make_user(f"logs-{kind}-{reason}")
+    reference = upload(api, user, vacancy=kind == "vacancy")
+    monkeypatch.setattr(settings, "use_stubs", True)
+    monkeypatch.setattr(scraper, "search_resumes", AsyncMock(return_value=[scraper._CV_POOL[0]]))
+    marker = "TEST-ONLY-PRIVATE-DETAIL"
+    if reason == "file_unavailable":
+        monkeypatch.setattr(scraper, "get_resume_file", AsyncMock(side_effect=OSError(marker)))
+    elif reason == "bad_pdf":
+        monkeypatch.setattr(scraper, "get_resume_file", AsyncMock(return_value=b"not PDF"))
+    else:
+        error = scraper.ServiceError(marker) if reason == "extract_failed" else ValueError(marker)
+        error.__cause__ = RuntimeError("TEST-ONLY-CHAIN-DETAIL")
+        monkeypatch.setattr(main, "_persist_found_resume", AsyncMock(side_effect=error))
+    caplog.set_level(logging.INFO, logger="main")
+    path = (f"/api/resumes/{reference['id']}/similar-search" if kind == "similar"
+            else f"/api/vacancies/{reference['id']}/resume-search")
+    response = api(user).post(path)
+    assert response.status_code == 200 and len(response.json()["failed"]) == 1
+    warnings = [record for record in caplog.records if record.name == "main" and record.levelno == logging.WARNING]
+    assert len(warnings) == 1 and warnings[0].getMessage() == f"resume search reason={reason}"
+    assert bool(warnings[0].exc_info) is (reason != "bad_pdf")
+    assert marker not in caplog.text and "TEST-ONLY-CHAIN-DETAIL" not in caplog.text
+    assert f"failed=1 reasons={{'{reason}': 1}}" in caplog.text
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("kind", ["pair", "vacancy"])
+def test_legacy_screening_row_returns_computed_details_without_llm(api, make_user, db, spies, kind):
+    user = make_user(f"legacy-{kind}")
+    reference = upload(api, user, vacancy=kind == "vacancy")
+    cand = db.fetch(
+        """INSERT INTO candidates (user_id, skills, resume_text, source, status)
+           VALUES ($1, '["python", "selenium"]'::jsonb, 'Python resume text pytest-legacy', 'api', 'pending')
+           RETURNING id""",
+        user["id"],
+    )[0]
+    if kind == "vacancy":
+        db.execute("INSERT INTO screenings (candidate_id, vacancy_id, match_score, ai_summary) VALUES ($1,$2,55,'Старий огляд')",
+                   cand["id"], reference["id"])
+        path = f"/api/resumes/{cand['id']}/compare-vacancy/{reference['id']}"
+    else:
+        db.execute("INSERT INTO screenings (candidate_id, original_candidate_id, match_score, ai_summary) VALUES ($1,$2,55,'Старий огляд')",
+                   cand["id"], reference["id"])
+        path = f"/api/resumes/{reference['id']}/compare/{cand['id']}"
+
+    llm_before = spies["llm"]
+    response = api(user).post(path)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["reused"] is True
+    assert spies["llm"] == llm_before              # legacy row: no LLM call
+    sc = body["screening"]
+    assert sc["ai_summary"] == "Старий огляд" and sc["match_score"] == 55
+    # Requirements come from the reference side; the candidate has only python and selenium.
+    assert sorted(sc["matched"]) == ["python"]
+    assert set(sc["missing"]) == {"docker", "fastapi", "postgresql"}
+    assert sc["required_total"] == 4 and sc["match_percent"] == 25
+    required = {s.lower() for s in (reference["required_skills"] if kind == "vacancy" else reference["skills"])}
+    assert set(sc["matched"]) | set(sc["missing"]) == required  # union is the reference requirement list
+    row = db.fetch("SELECT matched, missing, match_percent, required_total FROM screenings WHERE id=$1", sc["id"])[0]
+    assert row["matched"] is row["missing"] is row["match_percent"] is row["required_total"] is None
+
+
+@pytest.mark.integration
+def test_new_comparison_rows_store_structured_result(api, make_user, db):
+    user = make_user("cmp-struct")
+    reference = upload(api, user)
+    required = reference["skills"]
+    found = api(user).post(f"/api/resumes/{reference['id']}/similar-search", params={"max_results": 1}).json()["created"][0]
+    response = api(user).post(f"/api/resumes/{reference['id']}/compare/{found['id']}")
+    assert response.status_code == 200, response.text
+    sc = response.json()["screening"]
+    assert isinstance(sc["matched"], list) and isinstance(sc["missing"], list)
+    assert set(sc["matched"]) | set(sc["missing"]) == {s.lower() for s in required}
+    assert not set(sc["matched"]) & set(sc["missing"])
+    assert sc["required_total"] == len(set(required))
+    assert sc["match_percent"] == round(100 * len(sc["matched"]) / len(required))
+    stored = db.fetch("SELECT matched, missing, match_percent, required_total FROM screenings WHERE id=$1", sc["id"])[0]
+    assert stored["matched"] == sc["matched"] and stored["missing"] == sc["missing"]
+    assert stored["match_percent"] == sc["match_percent"] and stored["required_total"] == sc["required_total"]
+
+
+@pytest.mark.integration
+def test_vacancy_queue_entries_carry_structured_result(api, make_user):
+    user = make_user("queue-struct")
+    vac = upload(api, user, vacancy=True)
+    body = api(user).post(f"/api/vacancies/{vac['id']}/resume-search", params={"max_results": 2}).json()
+    assert body["queue"]
+    for entry in body["queue"]:
+        assert isinstance(entry["matched"], list) and isinstance(entry["missing"], list)
+        assert type(entry["required_total"]) is int and entry["required_total"] >= 0
+        assert entry["match_percent"] is None or 0 <= entry["match_percent"] <= 100
+        assert set(entry["matched"]) | set(entry["missing"]) == {s.lower() for s in vac["required_skills"]}
+
+
+@pytest.mark.integration
+def test_candidate_photo_and_birth_roundtrip_api_and_db(api, make_user, db, monkeypatch):
+    from datetime import date
+    from services import scraper
+
+    user = make_user("photo-birth")
+    reference = upload(api, user)
+    item = actor_item()
+    monkeypatch.setattr(settings, "use_stubs", False)
+    monkeypatch.setattr(settings, "apify_cv_actor", "test-only-actor")
+    monkeypatch.setattr(settings, "apify_token", "test-only-token")
+    monkeypatch.setattr(scraper, "_real_run_actor", MagicMock(return_value=[item]))
+    created = api(user).post(f"/api/resumes/{reference['id']}/similar-search").json()["created"]
+    assert created and created[0]["photo_url"] == item["photoUrl"]
+    assert created[0]["birth_date"] == "1978-05-28"
+    stored = db.fetch("SELECT photo_url, birth_date FROM candidates WHERE id=$1", created[0]["id"])[0]
+    assert stored["photo_url"] == item["photoUrl"] and stored["birth_date"] == date(1978, 5, 28)
