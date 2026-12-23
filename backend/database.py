@@ -131,7 +131,7 @@ CREATE INDEX IF NOT EXISTS idx_screenings_vacancy ON screenings(vacancy_id);
 async def init_pool() -> asyncpg.Pool:
     global _pool
     if _pool is None:
-        _pool = await asyncpg.create_pool(dsn=settings.database_url, min_size=1, max_size=10)
+        _pool = await asyncpg.create_pool(dsn=settings.database_url, ssl=settings.db_ssl, min_size=1, max_size=10)
     return _pool
 
 
