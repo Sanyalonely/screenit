@@ -90,14 +90,136 @@ def test_protected_routes_reject_anonymous_or_garbage_tokens(api, token):
         assert res.headers.get("cache-control") == "no-store"
 
 
-def test_session_cookie_flags(api, make_user, client):
+def test_logout_then_login_again_restores_session(api, make_user, client):
+    """Full cycle: register -> me -> logout -> me 401 -> login -> me 200.
+
+    The logout response must actually clear the cookie in a cookie jar (matching
+    attributes), otherwise a browser keeps the old session token and the second
+    login looks like it did nothing.
+    """
+    user = make_user("cycle")
+    assert api(user).get("/api/me").status_code == 200
+
+    res = client.post("/api/auth/login", json={"email": user["email"], "password": PASSWORD})
+    assert res.status_code == 200
+    token = res.cookies.get("session")
+    client.cookies.clear()
+    assert token and token != user["token"]
+
+    a = api(None)
+    assert a.get("/api/me", token=token).status_code == 200
+    res = a.post("/api/auth/logout", token=token)
+    assert res.status_code == 200
+    # The clearing Set-Cookie is the browser-visible contract; its attributes are
+    # asserted in test_logout_deletes_cookie_with_matching_attributes (httpx's own
+    # cookie jar ignores deletions for every SameSite mode, so the jar is no proof).
+    assert 'session=""' in res.headers.get("set-cookie", "") and "Max-Age=0" in res.headers["set-cookie"]
+    client.cookies.clear()  # emulate the browser dropping the cookie
+    assert a.get("/api/me", token=token).status_code == 401
+    assert a.get("/api/me").status_code == 401
+
+    res = client.post("/api/auth/login", json={"email": user["email"], "password": PASSWORD})
+    assert res.status_code == 200
+    fresh = res.cookies.get("session")
+    client.cookies.clear()
+    assert fresh and fresh != token
+    assert a.get("/api/me", token=fresh).status_code == 200
+
+
+@pytest.mark.parametrize("mode, expect_secure", [("lax", False), ("strict", False), ("none", True)])
+def test_session_cookie_flags(api, make_user, client, monkeypatch, mode, expect_secure):
+    """Set-Cookie on login carries the configured SameSite (+ Secure for "none").
+
+    SameSite=none is the only mode a browser sends for cross-site XHR
+    (Vercel frontend -> Render backend); Secure is mandatory together with it.
+    """
+    import main
+
     user = make_user("cookie")
+    monkeypatch.setattr(main.settings, "session_cookie_samesite", mode)
     res = client.post("/api/auth/login", json={"email": user["email"], "password": PASSWORD})
     client.cookies.clear()
     assert res.status_code == 200
     cookie = res.headers.get("set-cookie", "")
     assert "session=" in cookie and "HttpOnly" in cookie
-    assert "SameSite=lax" in cookie and "Path=/" in cookie and "Max-Age=604800" in cookie
+    assert f"SameSite={mode}" in cookie and "Path=/" in cookie and "Max-Age=604800" in cookie
+    assert ("Secure" in cookie) is expect_secure
+
+
+@pytest.mark.parametrize("mode", ["lax", "strict", "none"])
+def test_logout_deletes_cookie_with_matching_attributes(api, make_user, client, monkeypatch, mode):
+    """The clearing Set-Cookie must repeat the login attributes, not "lax" always."""
+    import main
+
+    user = make_user("logout-attr")
+    monkeypatch.setattr(main.settings, "session_cookie_samesite", mode)
+    login = client.post("/api/auth/login", json={"email": user["email"], "password": PASSWORD})
+    token = login.cookies.get("session")
+    set_flags = login.headers.get("set-cookie", "")
+    client.cookies.clear()
+
+    res = api(None).post("/api/auth/logout", token=token)
+    assert res.status_code == 200
+    delete = res.headers.get("set-cookie", "")
+    assert 'session=""' in delete and "Max-Age=0" in delete
+    assert f"SameSite={mode}" in delete, (set_flags, delete)
+    assert "Path=/" in delete and "HttpOnly" in delete
+    assert ("Secure" in delete) == ("Secure" in set_flags)
+    assert api(None).get("/api/me", token=token).status_code == 401
+
+
+def test_register_sets_cookie_with_configured_samesite(client, db, monkeypatch):
+    """Register must use the same cookie flags as login (both start a session)."""
+    import main
+    from conftest import NONCE
+
+    email = f"pytest-{NONCE}-reg-none@pytest.local"
+    monkeypatch.setattr(main.settings, "session_cookie_samesite", "none")
+    res = client.post("/api/auth/register", json={"email": email, "password": PASSWORD})
+    user_id = res.json().get("id") if res.status_code == 201 else None
+    try:
+        assert res.status_code == 201, res.text
+        cookie = res.headers.get("set-cookie", "")
+        assert "SameSite=none" in cookie and "Secure" in cookie and "HttpOnly" in cookie
+    finally:
+        client.cookies.clear()
+        if user_id is not None:
+            db.execute("DELETE FROM sessions WHERE user_id=$1", user_id)
+            db.execute("DELETE FROM users WHERE id=$1", user_id)
+
+
+def test_cors_preflight_allows_credentials_for_configured_origin(client):
+    """Cross-site login is only possible if preflight permits the origin + cookies."""
+    res = client.request(
+        "OPTIONS", "/api/auth/login",
+        headers={"Origin": "http://localhost:5173",
+                 "Access-Control-Request-Method": "POST",
+                 "Access-Control-Request-Headers": "content-type"},
+    )
+    assert res.status_code == 200
+    assert res.headers.get("access-control-allow-origin") == "http://localhost:5173"
+    assert res.headers.get("access-control-allow-credentials") == "true"
+    assert "post" in (res.headers.get("access-control-allow-methods") or "").lower()
+    assert "content-type" in (res.headers.get("access-control-allow-headers") or "").lower()
+
+
+def test_cors_rejects_unconfigured_origin(client):
+    """A foreign origin gets no CORS grant (protected endpoints stay non-public)."""
+    res = client.request(
+        "OPTIONS", "/api/me",
+        headers={"Origin": "http://not-configured.example",
+                 "Access-Control-Request-Method": "GET"},
+    )
+    assert res.status_code == 400
+    assert "access-control-allow-origin" not in res.headers
+
+
+def test_cors_headers_present_on_401_response(client):
+    """The frontend must be able to read the 401 (else it reports a connection error)."""
+    res = client.get("/api/me", headers={"Origin": "http://localhost:5173"})
+    assert res.status_code == 401
+    assert res.headers.get("access-control-allow-origin") == "http://localhost:5173"
+    assert res.headers.get("access-control-allow-credentials") == "true"
 
 
 def test_candidate_created_by_user_not_visible_to_other_user(api, make_user):

@@ -57,6 +57,51 @@ def test_settings_cors_origins_merge_frontend_url_alias(monkeypatch):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("value, expected", [
+    ("require", "require"), ("  Require  ", "require"), ("VERIFY-FULL", "verify-full"),
+    ("disable", "disable"), ("bogus", "prefer"), ("", "prefer"), ("none", "prefer"),
+])
+def test_settings_db_ssl_modes(monkeypatch, value, expected):
+    monkeypatch.setenv("DB_SSL", value)
+    monkeypatch.delenv("DB-SSL", raising=False)
+    assert Settings().db_ssl == expected
+
+
+def test_settings_db_ssl_default_alias_and_priority(monkeypatch):
+    monkeypatch.delenv("DB_SSL", raising=False)
+    monkeypatch.delenv("DB-SSL", raising=False)
+    assert Settings().db_ssl == "prefer"    # local portable PG has no TLS (proved by probe)
+    monkeypatch.setenv("DB-SSL", "require")
+    assert Settings().db_ssl == "require"   # cloud alias
+    monkeypatch.setenv("DB_SSL", "disable")
+    assert Settings().db_ssl == "disable"   # canonical beats alias
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["disable", "prefer", "require"])
+async def test_init_pool_forwards_ssl_mode(monkeypatch, mode):
+    import database
+
+    calls = {}
+
+    async def fake_create_pool(**kwargs):
+        calls.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(database, "_pool", None)
+    monkeypatch.setattr(database.asyncpg, "create_pool", fake_create_pool)
+    monkeypatch.setattr(database.settings, "db_ssl", mode)
+    try:
+        await database.init_pool()
+    finally:
+        monkeypatch.setattr(database, "_pool", None)
+    assert calls["ssl"] == mode
+    assert calls["min_size"] == 1 and calls["max_size"] == 10
+    assert "dsn" in calls
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("name, attribute", [("APIFY_CV_INPUT", "apify_cv_input"),
                                              ("APIFY_VACANCY_INPUT", "apify_vacancy_input")])
 @pytest.mark.parametrize("value", ["", "{", "[]", "null", "42", "true"])

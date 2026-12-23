@@ -131,7 +131,16 @@ CREATE INDEX IF NOT EXISTS idx_screenings_vacancy ON screenings(vacancy_id);
 async def init_pool() -> asyncpg.Pool:
     global _pool
     if _pool is None:
-        _pool = await asyncpg.create_pool(dsn=settings.database_url, min_size=1, max_size=10)
+        # TLS mode comes from DB_SSL/DB-SSL: the local portable PostgreSQL runs
+        # without TLS (default "prefer"), Supabase sets "require"/"verify-full".
+        # Hardcoding a mode here breaks startup for whichever environment is
+        # not TLS-enabled, so settings.db_ssl is the single source of truth.
+        _pool = await asyncpg.create_pool(
+            dsn=settings.database_url,
+            ssl=settings.db_ssl,
+            min_size=1,
+            max_size=10
+        )
     return _pool
 
 

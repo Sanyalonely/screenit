@@ -32,6 +32,10 @@ def _json_object(value: str) -> dict:
     return parsed if isinstance(parsed, dict) else {}
 
 
+# asyncpg >= 0.26 accepts these ssl mode strings directly.
+_DB_SSL_MODES = ("disable", "allow", "prefer", "require", "verify-ca", "verify-full")
+
+
 class Settings:
     """Runtime settings resolved once at import time from the environment."""
 
@@ -42,6 +46,11 @@ class Settings:
         self.database_url: str = os.getenv(
             "DATABASE_URL", os.getenv("DB-URL", "postgresql://postgres:postgres@localhost:5433/screening")
         )
+        # SSL mode for the DB pool (Supabase cloud expects TLS). The local portable
+        # PostgreSQL runs without TLS, so the default is "prefer" (tries SSL, then
+        # falls back); the cloud sets DB_SSL/DB-SSL to "require" (or verify-full).
+        db_ssl_raw = (os.getenv("DB_SSL", os.getenv("DB-SSL", "")) or "").strip().lower()
+        self.db_ssl: str = db_ssl_raw if db_ssl_raw in _DB_SSL_MODES else "prefer"
 
         # --- Uploads / files ----------------------------------------------
         # Never inside the source tree: defaults to C:\project-env\uploads for

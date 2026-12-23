@@ -641,12 +641,23 @@ def _session_hash(token: str | None) -> str | None:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def _set_session_cookie(response: Response, token: str, request: Request) -> None:
+def _session_cookie_flags(request: Request) -> tuple[str, bool]:
+    """SameSite/Secure for the session cookie, shared by set and delete.
+
+    A cookie is only removed when the deletion attributes match the stored
+    cookie, so logout must reuse the exact flags used at login. SameSite=none is
+    what makes the session survive split hosting (Vercel frontend + Render
+    backend); browsers reject it without Secure, so Secure is forced here.
+    """
     samesite = settings.session_cookie_samesite
+    return samesite, request.url.scheme == "https" or samesite == "none"
+
+
+def _set_session_cookie(response: Response, token: str, request: Request) -> None:
+    samesite, secure = _session_cookie_flags(request)
     response.set_cookie(
         "session", token, max_age=7 * 24 * 60 * 60, httponly=True,
-        samesite=samesite, path="/",
-        secure=request.url.scheme == "https" or samesite == "none",
+        samesite=samesite, path="/", secure=secure,
     )
     response.headers["Cache-Control"] = "no-store"
 
@@ -688,13 +699,16 @@ async def login_user(change: AuthLogin, request: Request, response: Response) ->
 
 
 @app.post("/api/auth/logout")
-async def logout_user(session: Annotated[str | None, Cookie()] = None) -> JSONResponse:
+async def logout_user(request: Request, session: Annotated[str | None, Cookie()] = None) -> JSONResponse:
     try:
         token_hash = _session_hash(session)
         if token_hash is not None:
             await database.delete_session(token_hash)
         response = JSONResponse({"message": "Ви вийшли з акаунта"}, headers={"Cache-Control": "no-store"})
-        response.delete_cookie("session", path="/", httponly=True, samesite="lax")
+        samesite, secure = _session_cookie_flags(request)
+        response.delete_cookie(
+            "session", path="/", httponly=True, secure=secure, samesite=samesite
+        )
         return response
     except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError, ValueError, TypeError):
         return JSONResponse({"error": "Не вдалося вийти з акаунта"}, status_code=500)

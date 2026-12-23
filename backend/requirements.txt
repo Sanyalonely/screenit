@@ -1,6 +1,6 @@
 fastapi
 uvicorn[standard]
-asyncpg
+asyncpg>=0.26
 PyMuPDF==2.3
 python-docx==1.2.0
 requests

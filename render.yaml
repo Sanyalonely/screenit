@@ -1,0 +1,67 @@
+# Render Blueprint для backend ScreenIT (связка Vercel + Render + Supabase).
+#
+# ВАЛИДАЦИЯ: render blueprints validate render.yaml (Render CLI >= 2.7.0) или
+# https://render.com/schema/render.yaml.json. Ключи взяты из render.com/docs/blueprint-spec:
+# runtime: docker (замена env), dockerfilePath/dockerContext (относительно rootDir),
+# healthCheckPath, envVars {key, value | sync: false | generateValue: true}.
+#
+# СЕКРЕТОВ В ФАЙЛЕ НЕТ. sync: false означает «запросить значение в дашборде Render»;
+# такие значения (DSN с паролем, API-ключи) не попадают ни в git, ни в логи.
+#
+# База данных — внешний Supabase, НЕ Render Postgres: в `databases` здесь ничего нет,
+# чтобы Blueprint не создал лишнюю БД и не перезаписал существующую.
+
+services:
+  - type: web
+    runtime: docker
+    name: screenit-backend
+    rootDir: backend               # Dockerfile собирает COPY ./requirements.txt и т.д. из backend/
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    # Команда запуска НЕ задана здесь (dockerCommand намеренно отсутствует): авторитетный
+    # источник — CMD в backend/Dockerfile. Спека Render Blueprint не уточняет, пропускается
+    # ли значение dockerCommand через shell или разбирается как argv, поэтому строка с
+    # кавычками и ${PORT:-8000} могла бы уронить старт; Dockerfile от этого не зависит.
+    healthCheckPath: /health       # публичный, без авторизации (main.py: @app.get("/health"))
+    plan: free                     # для нагруженного прод-стенда: 0.5c-512mb или выше
+    autoDeployTrigger: commit
+    envVars:
+      # --- База данных (Supabase) -------------------------------------------
+      - key: DATABASE_URL          # секрет: DSN с паролем, задаётся только в дашборде
+        sync: false
+      - key: DB_SSL
+        value: require             # TLS обязателен для Supabase (см. docs/DEPLOY_VERCEL_RENDER_SUPABASE.md)
+
+      # --- Авторизация при разделённом хостинге Vercel -> Render -------------
+      - key: SESSION_COOKIE_SAMESITE
+        value: none                # иначе браузер не пришлёт cookie на /api/me из другого домена
+      - key: FRONTEND_URL          # алиас FRONTEND-URL, читается config.py; https-.origin Vercel
+        sync: false                # например https://<имя-проекта>.vercel.app (без завершающего /)
+      - key: CORS_ORIGINS
+        sync: false                # тот же origin Vercel (можно несколько через запятую)
+
+      # --- Прочее поведение приложения --------------------------------------
+      - key: USE_STUBS
+        sync: false                # true = оффлайн-заглушки, false = реальные LLM/Apify
+      - key: UPLOAD_DIR
+        value: /app/uploads        # каталог внутри контейнера; на Render он ephemeral
+      - key: DEMO_USER_EMAIL
+        sync: false
+
+      # --- Внешние провайдеры (значения-секреты — только в дашборде) ---------
+      - key: LLM_API_KEY
+        sync: false
+      - key: LLM_BASE_URL
+        sync: false
+      - key: LLM_MODEL
+        sync: false
+      - key: APIFY_TOKEN
+        sync: false
+      - key: APIFY_CV_ACTOR
+        sync: false
+      - key: APIFY_VACANCY_ACTOR
+        sync: false
+      - key: APIFY_CV_INPUT
+        sync: false
+      - key: APIFY_VACANCY_INPUT
+        sync: false
