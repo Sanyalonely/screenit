@@ -28,9 +28,116 @@ def cap_results(max_results: int | None) -> int:
     return min(max_results, settings.scraper_max_limit)
 
 
-async def search_resumes(skills: list[str], max_results: int | None = 5) -> list[dict[str, Any]]:
-    """Search CVs by key skills. Returns Apify dataset items (see _CV_POOL
-    for the item shape, which mirrors real Robota.ua scraper output)."""
+# Product rule: a vacancy search returns at most 5 items, while resumes keep the
+# 5/10 default-and-max plan. Applied on every vacancy layer (endpoint, actor input,
+# dataset read), so an APIFY_VACANCY_INPUT override cannot raise it.
+VACANCY_MAX_RESULTS = 5
+
+
+def _clamp_actor_limit(run_input: dict[str, Any], ceiling: int | None = None) -> int:
+    """Force the actor-side result cap after APIFY_*_INPUT overrides are merged.
+
+    maxResults is the field that bounds how many pages the actor scrapes, so an
+    environment override must never raise it above scraper_max_limit (or above the
+    stricter per-kind ceiling). The same value is what _real_run_actor later reads
+    back from the dataset, so one clamp covers both the run and the read. Anything
+    non-integer or non-positive falls back to the capped default limit.
+    """
+    value = run_input.get("maxResults")
+    limit = cap_results(value if type(value) is int else None)
+    if ceiling is not None:
+        limit = min(limit, ceiling)
+    run_input["maxResults"] = limit
+    return limit
+
+
+# Product rule for the real CV search: Robota.ua reads the actor's free-text keywords as
+# "all terms at once", so even four skills - let alone the whole resume list - return zero
+# publicly visible CVs. Exactly ONE term goes out, picked by _pick_cv_keyword, and the
+# actor's default ThreeMonths posting window is widened to the whole archive.
+# APIFY_CV_INPUT is merged after these defaults, so an operator can still override both;
+# maxResults stays under the plan ceiling (5 default / 10 max) via _clamp_actor_limit.
+CV_SEARCH_PERIOD = "All"
+
+# Ranked vocabularies for picking that one term: the earlier an entry sits, the more it
+# counts as the candidate's main stack (rank order wins over the order in the skills list).
+# Lowercase, matched as whole tokens.
+CV_LANGUAGES = ("python", "java", "javascript", "typescript", "php", "c#", "c++", "go", "ruby",
+                "swift", "kotlin", "rust", "scala", "perl", "dart", "lua", "groovy", "objective-c",
+                "delphi", "pascal", "1c", "1с", "sql")
+CV_FRAMEWORKS = ("django", "fastapi", "flask", "react", "angular", "vue", "svelte", "next.js", "nuxt",
+                 "nestjs", "express", "spring", "laravel", "symfony", "yii", "rails", ".net", "asp.net",
+                 "hibernate", "flutter", "react native", "xamarin", "pytorch", "tensorflow")
+
+
+def _cv_token(term: str) -> re.Pattern:
+    """Whole-token pattern for a ranked term: no letter or digit may touch it, so "java"
+    never fires inside "javascript" and "go" never inside "logo". re.escape keeps the
+    punctuation of c++, c#, .net and next.js literal."""
+    return re.compile(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])")
+
+
+CV_LANGUAGE_TERMS = tuple((term, _cv_token(term)) for term in CV_LANGUAGES)
+CV_FRAMEWORK_TERMS = tuple((term, _cv_token(term)) for term in CV_FRAMEWORKS)
+
+
+def _cv_texts(values: Any) -> list[str]:
+    """Clean a skills list: lowercase, stripped, non-strings and blanks dropped, order kept."""
+    if not isinstance(values, (list, tuple, set, frozenset)):
+        return []
+    return [text for text in (
+        value.strip().lower() for value in values if isinstance(value, str)) if text]
+
+
+def _cv_title_text(title: Any) -> str:
+    """First non-empty line of a profession name / resume heading, lowercase, up to 200
+    characters. A missing, non-string or blank title means "no title" (empty string)."""
+    if not isinstance(title, str):
+        return ""
+    for line in title.splitlines():
+        text = line.strip()
+        if text:
+            return text.lower()[:200]
+    return ""
+
+
+def _first_ranked_term(ranked: tuple, text: str) -> str | None:
+    for term, pattern in ranked:
+        if pattern.search(text):
+            return term
+    return None
+
+
+def _pick_cv_keyword(skills: Any, title: Any = None) -> str:
+    """The single search term sent to the CV actor, by strict priority:
+
+    1. a known word inside the job title (languages before frameworks);
+    2. else the highest-ranked language among the skills (rank order, not list order);
+    3. else the highest-ranked framework among the skills;
+    4. else the first non-empty skill.
+
+    Empty string when there is nothing to search by; both search endpoints refuse an
+    empty skill list with a 400 before this is ever reached.
+    """
+    texts = _cv_texts(skills)
+    heading = _cv_title_text(title)
+    joined = " ".join(texts)
+    for ranked, haystack in ((CV_LANGUAGE_TERMS, heading), (CV_FRAMEWORK_TERMS, heading),
+                             (CV_LANGUAGE_TERMS, joined), (CV_FRAMEWORK_TERMS, joined)):
+        if haystack:
+            found = _first_ranked_term(ranked, haystack)
+            if found:
+                return found
+    return texts[0] if texts else ""
+
+
+async def search_resumes(skills: list[str], max_results: int | None = 5,
+                         title: str | None = None) -> list[dict[str, Any]]:
+    """Search CVs by one key skill. Returns Apify dataset items (see _CV_POOL
+    for the item shape, which mirrors real Robota.ua scraper output).
+
+    `title` (a vacancy title or the source resume heading) only steers which single term
+    is sent in real mode; the offline stub keeps matching on the full skill list."""
     limit = cap_results(max_results)
     if settings.use_stubs:
         if _fail_simulated("STUB_FAIL_APIFY"):
@@ -38,9 +145,14 @@ async def search_resumes(skills: list[str], max_results: int | None = 5) -> list
         return await asyncio.to_thread(_stub_search, skills, limit)
     if not settings.apify_cv_actor.strip():
         raise ServiceError("Не налаштовано APIFY_CV_ACTOR (SCRAPER-ID) для пошуку резюме")
-    # shortcut: actor input schema is unverified; confirm search/limit in Azure before live use.
-    run_input = {"search": " ".join(skills or []), "limit": limit}
+    # Field names follow the actor's published input schema (APIFY_CV_ACTOR):
+    # keywords:string, period:enum, maxResults:integer, fetchDetail:boolean.
+    # keywords carries exactly one ranked term, never a list of skills.
+    run_input = {"keywords": _pick_cv_keyword(skills, title), "period": CV_SEARCH_PERIOD,
+                 "maxResults": limit, "fetchDetail": True}
     run_input.update(settings.apify_cv_input)
+    # Resumes keep the plan ceiling (scraper_max_limit), no vacancy clamp here.
+    _clamp_actor_limit(run_input)
     return await asyncio.to_thread(_real_run_actor, settings.apify_cv_actor, run_input)
 
 
@@ -171,6 +283,54 @@ def normalize_resume_metadata(item: Any) -> dict[str, Any]:
     }
 
 
+_PSEUDO_SKILL_RE = re.compile(r"^(?:\.{3}|…)|\bmore items?\b", re.IGNORECASE)
+
+
+def _vacancy_skills(item: dict[str, Any]) -> list[str]:
+    """Deduplicated clean skill names from the actor's skills/required_skills list.
+
+    The vacancy actor truncates long lists with placeholder entries such as
+    "... 2 more items"; those are scraped UI artefacts, not skills.
+    """
+    raw = item.get("skills")
+    if not isinstance(raw, list):
+        raw = item.get("required_skills")
+    skills: list[str] = []
+    for entry in raw if isinstance(raw, list) else []:
+        text = _optional_text(entry)
+        if text is None or len(skills) >= 50 or _PSEUDO_SKILL_RE.search(text):
+            continue
+        if text not in skills:
+            skills.append(text)
+    return skills
+
+
+def normalize_vacancy(item: Any) -> dict[str, Any]:
+    """Map a vacancy dataset item onto the vacancies columns, nothing else.
+
+    Only fields the schema stores are read: jobId/title/description(or
+    shortDescription)/skills/portalUrl(or applyUrl)/company/cityName. Salary,
+    coordinates, HTML bodies, dates and boolean flags are deliberately ignored.
+    Stub items use externalId/required_skills/url/city, which are accepted as
+    fallbacks so local development keeps working.
+    """
+    item = item if isinstance(item, dict) else {}
+    external_id = (_optional_text(item.get("jobId")) or _optional_text(item.get("externalId"))
+                   or _optional_text(item.get("jobKey")))
+    description = _optional_text(item.get("description")) or _optional_text(item.get("shortDescription"))
+    source_url = (_http_url(item.get("portalUrl")) or _http_url(item.get("applyUrl"))
+                  or _http_url(item.get("url")))
+    return {
+        "external_id": external_id,
+        "title": _optional_text(item.get("title")),
+        "description": description,
+        "required_skills": _vacancy_skills(item),
+        "source_url": source_url,
+        "company": _optional_text(item.get("company")),
+        "city_name": _optional_text(item.get("cityName")) or _optional_text(item.get("city")),
+    }
+
+
 def is_fileless_resume(item: Any) -> bool:
     return isinstance(item, dict) and item.get("hasFile") is False
 
@@ -271,16 +431,28 @@ async def get_resume_file(item: dict[str, Any]) -> bytes:
 
 
 async def search_vacancies(query: str, max_results: int | None = 5) -> list[dict[str, Any]]:
-    """Search vacancies (Robota.ua / Adzuna style items)."""
-    limit = cap_results(max_results)
-    # No vacancy actor has been supplied: keep this search stubbed even in real mode.
-    if settings.use_stubs or not settings.apify_vacancy_actor.strip():
+    """Search vacancies through the configured APIFY_VACANCY_ACTOR.
+
+    Real mode never falls back to the stub pool: an unconfigured vacancy actor is
+    a configuration error, not a licence to show demo vacancies as search results.
+    A vacancy search is capped at VACANCY_MAX_RESULTS (5) on every layer: the
+    returned list, the actor input (maxResults) and the dataset read, which reuses
+    that same maxResults value. Resumes keep the 5/10 plan and are untouched.
+    """
+    limit = min(cap_results(max_results), VACANCY_MAX_RESULTS)
+    if settings.use_stubs:
         if _fail_simulated("STUB_FAIL_APIFY"):
             raise ServiceError("Apify недоступний (імітація збою STUB_FAIL_APIFY)")
         return await asyncio.to_thread(_stub_search_vacancies, query, limit)
-    # shortcut: actor input schema is unverified; confirm query/limit in Azure before live use.
-    run_input = {"query": query, "limit": limit}
+    if not settings.apify_vacancy_actor.strip():
+        raise ServiceError("Не налаштовано APIFY_VACANCY_ACTOR для пошуку вакансій")
+    if not settings.apify_token.strip():
+        raise ServiceError("Не налаштовано APIFY_TOKEN (Apify-API) для пошуку вакансій")
+    # Field names follow the vacancy actor's published input schema:
+    # query:string, maxResults:integer, includeDetails:boolean.
+    run_input = {"query": query, "maxResults": limit, "includeDetails": True}
     run_input.update(settings.apify_vacancy_input)
+    _clamp_actor_limit(run_input, VACANCY_MAX_RESULTS)
     return await asyncio.to_thread(_real_run_actor, settings.apify_vacancy_actor, run_input)
 
 
@@ -313,7 +485,8 @@ def _real_run_actor(actor_id: str, run_input: dict[str, Any]) -> list[dict[str, 
         if not isinstance(dataset_id, str) or not dataset_id:
             raise ServiceError("Apify не повернув ідентифікатор набору даних")
         return list(client.dataset(dataset_id).list_items(
-            limit=cap_results(run_input.get("limit")), timeout=timedelta(seconds=60),
+            limit=cap_results(run_input.get("maxResults") if isinstance(run_input, dict) else None),
+            timeout=timedelta(seconds=60),
         ).items)
     except ServiceError:
         raise

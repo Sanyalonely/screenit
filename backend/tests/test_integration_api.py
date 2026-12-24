@@ -159,7 +159,7 @@ def test_search_same_external_id_changed_pdf_reuses_candidate(
     assert sha256_hex(first_pdf) != sha256_hex(second_pdf)
     payload = [first_pdf]
 
-    async def search(skills, max_results=5):
+    async def search(skills, max_results=5, **kwargs):
         return [dict(item)]
 
     async def get_file(record):
@@ -246,7 +246,7 @@ def test_same_external_id_is_independent_between_users(api, make_user, db, monke
     item = {"resumeId": f"pytest-{NONCE}-shared", "title": "Developer", "skills": ["python"]}
     payload = build_pdf(SKILL_LINES + ["Shared actor file"])
 
-    async def search(skills, max_results=5):
+    async def search(skills, max_results=5, **kwargs):
         return [dict(item)]
 
     async def get_file(record):

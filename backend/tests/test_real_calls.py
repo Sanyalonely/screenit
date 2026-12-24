@@ -225,7 +225,7 @@ def test_apify_call_timeout_dataset_limit_and_sdk_result(monkeypatch, model_resu
     run = (Run.model_construct(status="SUCCEEDED", default_dataset_id="test-dataset") if model_result
            else {"status": "SUCCEEDED", "defaultDatasetId": "test-dataset"})
     client = apify_mock(monkeypatch, run)
-    assert scraper._real_run_actor("test-only-actor", {"search": "python", "limit": 2}) == [actor_item()]
+    assert scraper._real_run_actor("test-only-actor", {"keywords": "python", "maxResults": 2}) == [actor_item()]
     kwargs = client.actor.return_value.call.call_args.kwargs
     assert kwargs["run_timeout"] == kwargs["wait_duration"] == kwargs["timeout"] == timedelta(seconds=300)
     assert kwargs["logger"] is None
@@ -260,18 +260,53 @@ async def test_resume_search_requires_configured_actor(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("actor", ["", "test-only-vacancy-actor"])
-async def test_vacancy_real_or_explicit_stub_fallback(monkeypatch, actor):
+async def test_vacancy_search_without_actor_is_an_error_not_a_stub(monkeypatch):
+    """Real mode must fail honestly: demo vacancies are never passed off as results."""
     monkeypatch.setattr(settings, "use_stubs", False)
-    monkeypatch.setattr(settings, "apify_vacancy_actor", actor)
+    monkeypatch.setattr(settings, "apify_vacancy_actor", "")
+    monkeypatch.setattr(settings, "apify_token", "test-only-token")
+    transport = MagicMock(return_value=[{"title": "mock vacancy"}])
+    monkeypatch.setattr(scraper, "_real_run_actor", transport)
+    with pytest.raises(scraper.ServiceError, match="APIFY_VACANCY_ACTOR"):
+        await scraper.search_vacancies("python", max_results=2)
+    transport.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_vacancy_search_without_token_is_an_error(monkeypatch):
+    monkeypatch.setattr(settings, "use_stubs", False)
+    monkeypatch.setattr(settings, "apify_vacancy_actor", "test-only-vacancy-actor")
+    monkeypatch.setattr(settings, "apify_token", "")
+    transport = MagicMock(return_value=[{"title": "mock vacancy"}])
+    monkeypatch.setattr(scraper, "_real_run_actor", transport)
+    with pytest.raises(scraper.ServiceError, match="APIFY_TOKEN"):
+        await scraper.search_vacancies("python", max_results=2)
+    transport.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_vacancy_search_real_mode_uses_the_actor(monkeypatch):
+    monkeypatch.setattr(settings, "use_stubs", False)
+    monkeypatch.setattr(settings, "apify_vacancy_actor", "test-only-vacancy-actor")
+    monkeypatch.setattr(settings, "apify_token", "test-only-token")
     transport = MagicMock(return_value=[{"title": "mock vacancy"}])
     monkeypatch.setattr(scraper, "_real_run_actor", transport)
     items = await scraper.search_vacancies("python", max_results=2)
-    assert items and len(items) <= 2
-    if actor:
-        transport.assert_called_once_with(actor, {"query": "python", "limit": 2})
-    else:
-        transport.assert_not_called()
+    assert items == [{"title": "mock vacancy"}]
+    transport.assert_called_once_with(
+        "test-only-vacancy-actor", {"query": "python", "maxResults": 2, "includeDetails": True},
+    )
+
+
+@pytest.mark.asyncio
+async def test_stub_mode_vacancy_search_still_uses_the_pool(monkeypatch):
+    """Local development keeps the offline pool; only real mode lost that shortcut."""
+    monkeypatch.setattr(settings, "use_stubs", True)
+    transport = MagicMock(side_effect=AssertionError("Stub cannot run actor"))
+    monkeypatch.setattr(scraper, "_real_run_actor", transport)
+    items = await scraper.search_vacancies("python", max_results=2)
+    assert len(items) == 2
+    transport.assert_not_called()
 
 
 @pytest.mark.asyncio

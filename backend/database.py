@@ -76,6 +76,12 @@ ALTER TABLE candidates ADD COLUMN IF NOT EXISTS birth_date DATE;
 
 ALTER TABLE candidates ADD COLUMN IF NOT EXISTS user_id INT REFERENCES users(id);
 ALTER TABLE vacancies ADD COLUMN IF NOT EXISTS user_id INT REFERENCES users(id);
+-- Vacancy search results (APIFY_VACANCY_ACTOR) carry no file: identify them by the
+-- source page instead. NULL for uploads, so the upload path is untouched.
+ALTER TABLE vacancies ADD COLUMN IF NOT EXISTS external_id TEXT;
+ALTER TABLE vacancies ADD COLUMN IF NOT EXISTS source_url TEXT;
+ALTER TABLE vacancies ADD COLUMN IF NOT EXISTS company TEXT;
+ALTER TABLE vacancies ADD COLUMN IF NOT EXISTS city_name TEXT;
 INSERT INTO users (email, role)
     VALUES (current_setting('app.demo_user_email'), 'recruiter')
     ON CONFLICT (email) DO NOTHING;
@@ -96,6 +102,7 @@ END $$;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_candidates_user_resume_hash ON candidates(user_id, resume_file_hash);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_candidates_user_source_external ON candidates(user_id, source, external_id) WHERE external_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_vacancies_user_file_hash ON vacancies(user_id, vacancy_file_hash);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_vacancies_user_source_external ON vacancies(user_id, source, external_id) WHERE external_id IS NOT NULL;
 ALTER TABLE candidates DROP CONSTRAINT IF EXISTS candidates_resume_file_hash_key;
 ALTER TABLE vacancies DROP CONSTRAINT IF EXISTS vacancies_vacancy_file_hash_key;
 
@@ -482,6 +489,47 @@ async def insert_vacancy(
             vacancy_file_hash,
             source,
             user_id,
+        )
+    return _vacancy_row(row) if row else None
+
+
+async def insert_api_vacancy(
+    *,
+    user_id: int,
+    title: str,
+    description: str | None,
+    required_skills: list[str],
+    external_id: str | None = None,
+    source_url: str | None = None,
+    company: str | None = None,
+    city_name: str | None = None,
+    connection: asyncpg.Connection | None = None,
+) -> dict[str, Any] | None:
+    """Save one searched vacancy as source='api'; None means it was already stored.
+
+    Dedup is the partial unique index on (user_id, source, external_id), so a
+    repeated search cannot create a second row and the caller counts it as skipped.
+    File columns stay NULL: the vacancy actor returns JSON items only.
+    """
+    async with candidate_connection(connection) as conn:
+        row = await conn.fetchrow(
+            """
+            INSERT INTO vacancies
+                (title, description, required_skills, source, user_id,
+                 external_id, source_url, company, city_name)
+            VALUES ($1, $2, $3::jsonb, 'api', $4, $5, $6, $7, $8)
+            ON CONFLICT (user_id, source, external_id)
+                WHERE external_id IS NOT NULL DO NOTHING
+            RETURNING *
+            """,
+            title,
+            description,
+            json.dumps(required_skills or [], ensure_ascii=False),
+            user_id,
+            external_id,
+            source_url,
+            company,
+            city_name,
         )
     return _vacancy_row(row) if row else None
 

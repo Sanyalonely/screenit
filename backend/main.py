@@ -19,15 +19,16 @@ from fastapi.exception_handlers import http_exception_handler, request_validatio
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import ValidationError
+from pydantic import BeforeValidator, ValidationError
 from starlette.concurrency import run_in_threadpool
 
 import database
 from config import settings
 from models import (
     AuthLogin, AuthRegister, Candidate, CandidateFavoriteUpdate, CandidatesResult, CandidateStatusUpdate, QueuedCandidate, ResumeUploadResult,
-    ScreeningPairResult, ScreeningVacancyPairResult, SearchResumeIssue, SearchResumesResult, StatsResult, UserOut,
-    VacanciesResult, VacancyResumeSearchResult, VacancyUploadResult,
+    ScreeningPairResult, ScreeningVacancyPairResult, SearchResumeIssue, SearchResumesResult,
+    SearchVacanciesResult, StatsResult, UserOut,
+    VacanciesResult, Vacancy, VacancyResumeSearchResult, VacancyUploadResult,
 )
 from services import ai_service, document_extraction, file_utils, scraper
 
@@ -38,7 +39,9 @@ DUPLICATE_VACANCY = "Вакансію вже було завантажено"
 NO_FILE_NO_TEXT = "У знайденому резюме немає файлу і немає тексту"
 
 
-def _log_search_failure(reason: str, reasons: dict[str, int], *, exc_info: bool = False) -> None:
+def _log_search_failure(
+    reason: str, reasons: dict[str, int], *, exc_info: bool = False, kind: str = "resume",
+) -> None:
     reasons[reason] = reasons.get(reason, 0) + 1
     error_info = None
     if exc_info:
@@ -46,7 +49,22 @@ def _log_search_failure(reason: str, reasons: dict[str, int], *, exc_info: bool 
         if error_type is not None:
             # Preserve the failure location/type, never provider messages or chained secrets.
             error_info = (RuntimeError, RuntimeError(error_type.__name__), traceback)
-    logger.warning("resume search reason=%s", reason, exc_info=error_info)
+    logger.warning("%s search reason=%s", kind, reason, exc_info=error_info)
+
+
+def _log_stub_mode_warning() -> None:
+    """Startup banner when USE_STUBS is on, so demo data is never mistaken for real output.
+
+    Variable names only: no key values, actor ids, tokens or DSNs are logged.
+    """
+    if not settings.use_stubs:
+        return
+    logger.warning("USE_STUBS is enabled: Apify and LLM calls are served by local stubs, so "
+                   "search results and comparisons are demo data, not real provider output")
+    logger.warning("Production needs USE_STUBS=false plus APIFY_TOKEN, APIFY_CV_ACTOR, "
+                   "APIFY_VACANCY_ACTOR and LLM_API_KEY (names are logged, values never)")
+    logger.warning("stub mode affects /api/resumes/{id}/similar-search, /api/vacancies/search "
+                   "and every comparison endpoint")
 
 
 @asynccontextmanager
@@ -55,6 +73,7 @@ async def lifespan(app: FastAPI):
         await database.init_pool()
         await database.init_tables()
         await database.ensure_user(settings.demo_user_email)
+        _log_stub_mode_warning()
         yield
     finally:
         await database.close_pool()
@@ -268,7 +287,7 @@ async def search_similar_resumes(
     if not skills:
         raise HTTPException(400, "У вихідному резюме немає навичок для пошуку")
     try:
-        items = await scraper.search_resumes(skills, max_results=max_results)
+        items = await scraper.search_resumes(skills, max_results=max_results, title=source.get("resume_text"))
     except (document_extraction.ServiceError, OSError, TimeoutError, TypeError, ValueError) as exc:
         raise HTTPException(502, "Не вдалося виконати пошук резюме через Apify") from exc
     if not isinstance(items, list):
@@ -509,7 +528,7 @@ async def search_resumes_for_vacancy(
     except (ValueError, TypeError) as exc:
         raise HTTPException(500, "Не вдалося отримати вакансію для пошуку") from exc
     try:
-        items = await scraper.search_resumes(skills, max_results=max_results)
+        items = await scraper.search_resumes(skills, max_results=max_results, title=vacancy.get("title"))
     except (document_extraction.ServiceError, OSError, TimeoutError, TypeError, ValueError) as exc:
         raise HTTPException(502, "Не вдалося виконати пошук резюме через Apify") from exc
     if not isinstance(items, list):
@@ -900,3 +919,85 @@ async def vacancies_list(user: AuthenticatedUser) -> VacanciesResult:
         return VacanciesResult(vacancies=await database.list_vacancies(user.id))
     except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError, ValueError, TypeError) as exc:
         raise HTTPException(500, "Не вдалося отримати список вакансій") from exc
+
+
+def _trimmed_query(value: object) -> object:
+    """Normalize a search query before FastAPI validates its length.
+
+    Query(min_length=2) sees the raw string, so "  a  " used to pass and the actor
+    received a one-letter query. Stripping first makes both the bounds check and the
+    value handed to scraper.search_vacancies work on the trimmed query; the 422 body
+    for a too-short query stays FastAPI's own (string_too_short)."""
+    return value.strip() if isinstance(value, str) else value
+
+
+@app.post("/api/vacancies/search", response_model=SearchVacanciesResult)
+async def search_vacancies_endpoint(
+    user: AuthenticatedUser,
+    query: Annotated[str, Query(min_length=2, max_length=200), BeforeValidator(_trimmed_query)],
+    max_results: Annotated[int, Query(ge=1, le=5)] = 5,
+) -> SearchVacanciesResult:
+    """Search vacancies through APIFY_VACANCY_ACTOR and store them as source='api'.
+
+    A misconfigured or unreachable provider is a 502 with our own message, never a
+    silent fall back to demo vacancies. Repeated results dedup on
+    (user_id, source, external_id) and count as skipped. At most
+    scraper.VACANCY_MAX_RESULTS (5) vacancies are ever processed and returned;
+    scraper.search_vacancies applies the same ceiling to the actor input.
+    """
+    try:
+        items = await scraper.search_vacancies(query, max_results=max_results)
+    except document_extraction.ServiceError as exc:
+        # ServiceError texts are ours and provider-detail free (see _real_run_actor).
+        raise HTTPException(502, str(exc)) from exc
+    except (OSError, TimeoutError, TypeError, ValueError) as exc:
+        raise HTTPException(502, "Не вдалося виконати пошук вакансій через Apify") from exc
+    if not isinstance(items, list):
+        raise HTTPException(502, "Apify повернув некоректний результат пошуку")
+
+    result = SearchVacanciesResult()
+    reasons: dict[str, int] = {}
+    for item in items[:min(max_results, scraper.VACANCY_MAX_RESULTS)]:
+        vacancy_data = scraper.normalize_vacancy(item)
+        external_id = vacancy_data["external_id"]
+        if not settings.use_stubs and external_id is None:
+            _log_search_failure("bad_item", reasons, kind="vacancy")
+            result.failed.append(SearchResumeIssue(detail="Некоректні дані знайденої вакансії"))
+            continue
+        if not vacancy_data["title"]:
+            _log_search_failure("no_title", reasons, kind="vacancy")
+            result.failed.append(SearchResumeIssue(external_id=external_id,
+                                                   detail="У вакансії немає назви, не вдалося її зберегти"))
+            continue
+        try:
+            vacancy = await database.insert_api_vacancy(
+                user_id=user.id,
+                title=vacancy_data["title"],
+                description=vacancy_data["description"],
+                required_skills=vacancy_data["required_skills"],
+                external_id=external_id,
+                source_url=vacancy_data["source_url"],
+                company=vacancy_data["company"],
+                city_name=vacancy_data["city_name"],
+            )
+        except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError, ValueError, TypeError):
+            _log_search_failure("save_failed", reasons, exc_info=True, kind="vacancy")
+            result.failed.append(SearchResumeIssue(external_id=external_id, detail="Не вдалося зберегти вакансію"))
+        else:
+            if vacancy is None:
+                result.skipped.append(SearchResumeIssue(external_id=external_id, detail=DUPLICATE_VACANCY))
+            else:
+                result.created.append(Vacancy.model_validate(vacancy))
+
+    if not items:
+        result.message = "Вакансій не знайдено"
+    elif result.failed:
+        result.message = ("Пошук завершено частково: деякі вакансії не вдалося обробити"
+                          if result.created or result.skipped else "Не вдалося обробити знайдені вакансії")
+    elif not result.created:
+        result.message = "Усі знайдені вакансії вже збережені"
+    else:
+        result.message = "Пошук завершено, знайдені вакансії збережено"
+    logger.info("vacancy search saved=%d dup=%d failed=%d reasons=%s",
+                len(result.created), len(result.skipped), len(result.failed), reasons)
+    return result

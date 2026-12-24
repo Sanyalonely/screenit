@@ -81,6 +81,7 @@ def test_protected_routes_reject_anonymous_or_garbage_tokens(api, token):
         ("get", "/api/me"), ("get", "/api/candidates"), ("get", "/api/vacancies"), ("get", "/api/stats"),
         ("post", "/api/resumes/upload"), ("post", "/api/resumes/1/similar-search"),
         ("post", "/api/resumes/1/compare/2"), ("post", "/api/vacancies/1/resume-search"),
+        ("post", "/api/vacancies/search?query=python"),
         ("patch", "/api/candidates/1/status"),
     ):
         res = a.req(method, url, token=token,

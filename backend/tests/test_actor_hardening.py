@@ -116,21 +116,168 @@ def test_actor_input_invalid_overrides_are_empty(monkeypatch, name, attribute, v
 async def test_actor_input_shallow_override(monkeypatch, kind):
     name = "APIFY_CV_INPUT" if kind == "cv" else "APIFY_VACANCY_INPUT"
     attribute = "apify_cv_input" if kind == "cv" else "apify_vacancy_input"
-    override = {"limit": 3, "maxItems": 4, "options": {"city": "Київ"}}
+    # maxResults above the plan limit must be clamped, every other key passes through.
+    override = {"maxResults": 99, "maxItems": 4, "options": {"city": "Київ"}}
     monkeypatch.setenv(name, json.dumps(override))
     monkeypatch.setattr(settings, attribute, getattr(Settings(), attribute))
     monkeypatch.setattr(settings, "use_stubs", False)
+    monkeypatch.setattr(settings, "apify_token", "test-only-token")
     monkeypatch.setattr(settings, "apify_cv_actor" if kind == "cv" else "apify_vacancy_actor", "test-only-actor")
     transport = MagicMock(return_value=[])
     monkeypatch.setattr(scraper, "_real_run_actor", transport)
     if kind == "cv":
         await scraper.search_resumes(["python", "docker"], max_results=2)
-        expected = {"search": "python docker", **override}
+        # Only the single ranked term ("python") is sent, never the whole skill list.
+        expected = {"keywords": "python", "period": "All", "fetchDetail": True, **override}
+        # Resumes keep the plan ceiling of 10.
+        expected["maxResults"] = settings.scraper_max_limit
     else:
         await scraper.search_vacancies("python", max_results=2)
-        expected = {"query": "python", **override}
+        expected = {"query": "python", "includeDetails": True, **override}
+        # Vacancies are capped harder: an override can never ask for more than 5.
+        expected["maxResults"] = scraper.VACANCY_MAX_RESULTS
     transport.assert_called_once_with("test-only-actor", expected)
     assert getattr(settings, attribute) == override
+
+
+def cv_transport(monkeypatch):
+    """Real CV mode with the actor transport replaced: no network, no actor run."""
+    monkeypatch.setattr(settings, "use_stubs", False)
+    monkeypatch.setattr(settings, "apify_token", "test-only-token")
+    monkeypatch.setattr(settings, "apify_cv_actor", "test-only-actor")
+    monkeypatch.setattr(settings, "apify_cv_input", {})
+    transport = MagicMock(return_value=[])
+    monkeypatch.setattr(scraper, "_real_run_actor", transport)
+    return transport
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_resume_keywords_is_one_term_not_the_skill_list(monkeypatch):
+    """Robota.ua reads the free-text keywords as "all terms at once", so ten skills (and
+    even four, e.g. "ci/cd docker fastapi git") return zero public CVs. One term goes out."""
+    transport = cv_transport(monkeypatch)
+    skills = ["ci/cd", "docker", "fastapi", "git", "javascript", "linux",
+              "postgresql", "python", "rest api", "sql"]
+    await scraper.search_resumes(skills, max_results=5)
+    keywords = transport.call_args.args[1]["keywords"]
+    assert keywords == "python"
+    assert " " not in keywords, "keywords must stay a single term"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_resume_title_steers_the_single_keyword(monkeypatch):
+    transport = cv_transport(monkeypatch)
+    await scraper.search_resumes(["javascript", "react"], max_results=5, title="Python Developer")
+    assert transport.call_args.args[1]["keywords"] == "python"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_search_resumes_still_accepts_two_positional_arguments(monkeypatch):
+    """Old call style search_resumes(skills, max_results) must keep working."""
+    transport = cv_transport(monkeypatch)
+    await scraper.search_resumes(["java", "spring"], 3)
+    assert transport.call_args.args[1] == {"keywords": "java", "period": "All",
+                                           "maxResults": 3, "fetchDetail": True}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_stub_mode_still_receives_the_full_skill_list(monkeypatch):
+    """Offline development keeps its behaviour: full skills, title ignored."""
+    monkeypatch.setattr(settings, "use_stubs", True)
+    stub = MagicMock(return_value=[])
+    monkeypatch.setattr(scraper, "_stub_search", stub)
+    skills = ["python", "docker", "react", "sql"]
+    await scraper.search_resumes(skills, max_results=3, title="Go Developer")
+    assert stub.call_args.args == (skills, 3)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("skills, title, expected", [
+    # 1. known word in the title (languages before frameworks) beats the skills list.
+    (["javascript", "react"], "Python Developer", "python"),
+    (["python", "django"], "Senior FastAPI Engineer", "fastapi"),
+    (["python"], "C++/C# Developer", "c#"),          # c# is ranked before c++
+    (["python"], ".NET Team Lead", ".net"),
+    (["python"], "Розробник Python", "python"),      # cyrillic around a latin term
+    # 2. no usable title -> language by RANK, not by the order inside skills.
+    (["javascript", "python"], None, "python"),
+    (["typescript", "java"], None, "java"),
+    (["java", "javascript"], "Team Lead", "java"),
+    (["sql", "excel"], "", "sql"),
+    (["php", "laravel"], "   \n  ", "php"),          # blank/multiline title = no title
+    # 3. no language -> framework by rank.
+    (["fastapi", "django"], "Dev", "django"),
+    (["vue", "angular"], None, "angular"),
+    (["node.js", "express"], None, "express"),
+    (["react native", "xamarin"], None, "react"),    # shorter ranked term shadows it
+    # 4. nothing known -> first non-empty skill.
+    (["docker", "excel"], "Analyst", "docker"),
+    (["mysql", "excel"], None, "mysql"),             # "sql" must not fire inside "mysql"
+    (["logo design", "go"], None, "go"),             # "go" must not fire inside "logo"
+    (["objective-c", "ios"], None, "objective-c"),
+    (["1С:Предприятие", "excel"], None, "1с"),       # cyrillic variant of the term
+    # junk is ignored, never invented from
+    (["", None, 7, "   ", "python"], 42, "python"),
+    (["python"], ["Swift Developer"], "python"),     # non-string title = no title
+    ([], None, ""),
+    (["", "  "], "Manager", ""),
+    (None, "Python Developer", "python"),
+])
+def test_pick_cv_keyword_priority(skills, title, expected):
+    assert scraper._pick_cv_keyword(skills, title) == expected
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_resume_search_widens_the_actor_period(monkeypatch):
+    """The actor defaults to ThreeMonths; we ask for the whole archive instead."""
+    transport = cv_transport(monkeypatch)
+    await scraper.search_resumes(["python"], max_results=5)
+    payload = transport.call_args.args[1]
+    assert payload["period"] == scraper.CV_SEARCH_PERIOD == "All"
+    assert payload["maxResults"] == 5 and payload["fetchDetail"] is True
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_cv_input_override_wins_over_period_and_keywords(monkeypatch):
+    """APIFY_CV_INPUT is merged after these defaults, so an operator can re-point both."""
+    monkeypatch.setenv("APIFY_CV_INPUT", json.dumps({"period": "Week", "keywords": "fastapi", "maxResults": 99}))
+    monkeypatch.setattr(settings, "apify_cv_input", getattr(Settings(), "apify_cv_input"))
+    monkeypatch.setattr(settings, "use_stubs", False)
+    monkeypatch.setattr(settings, "apify_token", "test-only-token")
+    monkeypatch.setattr(settings, "apify_cv_actor", "test-only-actor")
+    transport = MagicMock(return_value=[])
+    monkeypatch.setattr(scraper, "_real_run_actor", transport)
+    await scraper.search_resumes(["python", "docker", "redis", "kafka", "sql"], max_results=3)
+    sent = transport.call_args.args[1]
+    assert sent["keywords"] == "fastapi" and sent["period"] == "Week"
+    # maxResults stays under the plan ceiling even when the override asks for more.
+    assert sent["maxResults"] == settings.scraper_max_limit
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["cv", "vacancy"])
+@pytest.mark.parametrize("junk", ["100", None, 0, -5, True, 1.5])
+async def test_actor_max_results_override_is_always_capped(monkeypatch, kind, junk):
+    """An override can lower maxResults, never raise or blank it."""
+    monkeypatch.setattr(settings, "use_stubs", False)
+    monkeypatch.setattr(settings, "apify_token", "test-only-token")
+    monkeypatch.setattr(settings, "apify_cv_actor" if kind == "cv" else "apify_vacancy_actor", "test-only-actor")
+    monkeypatch.setattr(settings, "apify_cv_input" if kind == "cv" else "apify_vacancy_input", {"maxResults": junk})
+    transport = MagicMock(return_value=[])
+    monkeypatch.setattr(scraper, "_real_run_actor", transport)
+    if kind == "cv":
+        await scraper.search_resumes(["python"], max_results=2)
+    else:
+        await scraper.search_vacancies("python", max_results=2)
+    sent = transport.call_args.args[1]
+    assert sent["maxResults"] == settings.scraper_default_limit
 
 
 @pytest.mark.unit
@@ -378,3 +525,20 @@ def test_candidate_photo_and_birth_roundtrip_api_and_db(api, make_user, db, monk
     assert created[0]["birth_date"] == "1978-05-28"
     stored = db.fetch("SELECT photo_url, birth_date FROM candidates WHERE id=$1", created[0]["id"])[0]
     assert stored["photo_url"] == item["photoUrl"] and stored["birth_date"] == date(1978, 5, 28)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("kind", ["similar", "vacancy"])
+def test_endpoints_hand_the_actor_one_ranked_keyword(api, make_user, monkeypatch, kind):
+    """Real mode with a mocked transport: both search endpoints must send exactly one
+    ranked term plus the widened period, not the skill list of the reference document."""
+    from services import scraper
+
+    user = make_user(f"kw-{kind}")
+    reference = upload(api, user, vacancy=kind == "vacancy")
+    actor, _llm = real_transports(monkeypatch, [[actor_item()]])
+    search(api, user, reference, kind)
+    payload = actor.call_args.args[1]
+    assert payload["period"] == scraper.CV_SEARCH_PERIOD == "All"
+    assert payload["keywords"] == "python"
+    assert " " not in payload["keywords"]

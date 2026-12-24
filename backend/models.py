@@ -63,6 +63,11 @@ class Vacancy(BaseModel):
     vacancy_file_hash: Optional[str] = None
     source: str
     created_at: Optional[datetime] = None
+    # Search results (source="api") only; uploads leave these NULL.
+    external_id: Optional[str] = None
+    source_url: Optional[str] = None
+    company: Optional[str] = None
+    city_name: Optional[str] = None
 
 
 class VacanciesResult(BaseModel):
@@ -155,6 +160,13 @@ class VacancyUploadResult(BaseModel):
 
 class VacancyResumeSearchResult(VacancyUploadResult):
     failed: list[SearchResumeIssue] = Field(default_factory=list)
+
+
+class SearchVacanciesResult(BaseModel):
+    created: list[Vacancy] = Field(default_factory=list)
+    skipped: list[SearchResumeIssue] = Field(default_factory=list)
+    failed: list[SearchResumeIssue] = Field(default_factory=list)
+    message: str = "Пошук вакансій завершено"
 
 
 class UserOut(BaseModel):

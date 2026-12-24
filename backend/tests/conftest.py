@@ -37,6 +37,14 @@ os.environ["USE_STUBS"] = "true"
 os.environ["UPLOAD_DIR"] = str(UPLOADS_DIR)
 for _flag in ("STUB_FAIL_LLM", "STUB_FAIL_APIFY"):
     os.environ.pop(_flag, None)
+# No test may reach a paid provider. config.py loads backend/.env, which carries the
+# developer's real APIFY_/LLM_ credentials; clearing them here (before any backend
+# import) makes every real-mode path stop at its "not configured" guard instead of
+# starting an actor run or an LLM request. Tests that exercise real-mode logic set
+# test-only values and replace the transport themselves.
+for _cred in ("APIFY_TOKEN", "Apify-API", "APIFY_CV_ACTOR", "APIFY_VACANCY_ACTOR",
+              "SCRAPER-ID", "LLM_API_KEY", "LLM-API"):
+    os.environ[_cred] = ""
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
@@ -296,9 +304,11 @@ def spies(monkeypatch, client):
         counts["llm"] += 1
         return await orig_llm(left, right, relation)
 
-    async def apify(skills, max_results=5):
+    async def apify(skills, max_results=5, **kwargs):
+        # **kwargs keeps the counter in sync with search_resumes' signature
+        # (it now also accepts title); behaviour is still the original call.
         counts["apify"] += 1
-        return await orig_apify(skills, max_results=max_results)
+        return await orig_apify(skills, max_results=max_results, **kwargs)
 
     monkeypatch.setattr(document_extraction, "analyze_resume", di_resume)
     monkeypatch.setattr(document_extraction, "analyze_vacancy", di_vac)
