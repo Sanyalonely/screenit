@@ -2,7 +2,9 @@ import { useEffect, useState } from 'react';
 import { getStats } from './api';
 
 const counters = [
-  ['found', 'Знайдено під час пошуку'],
+  // StatsResult.found is cumulative (all api-source candidates ever saved), not the
+  // per-search "Знайдено" counter, so the label must not look like a search result.
+  ['found', 'Збережено знайдених'],
   ['accepted', 'Прийнято'],
   ['rejected', 'Відхилено'],
   ['favorites', 'В обраному'],

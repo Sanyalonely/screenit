@@ -62,8 +62,12 @@ def actor_vacancy(**overrides):
 @pytest.mark.unit
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asked", [1, 3, 5, 6, 10, 99])
-async def test_vacancy_actor_never_asks_for_more_than_five(monkeypatch, asked):
-    """Layer 1+2: the vacancy payload maxResults is 5 at most, resumes keep 10."""
+async def test_both_actors_are_asked_for_the_delivery_window(monkeypatch, asked):
+    """Layer 1: maxResults is the fixed window for both kinds, never the asked max_results.
+
+    The asked value now bounds NEW rows in the endpoint, so the actor has to be told to walk
+    the listing: min(asked, 5)/min(asked, 10) would silently keep the repeat-search bug.
+    """
     monkeypatch.setattr(scraper.settings, "use_stubs", False)
     monkeypatch.setattr(scraper.settings, "apify_token", "test-only-token")
     monkeypatch.setattr(scraper.settings, "apify_cv_actor", "test-only-cv-actor")
@@ -73,14 +77,14 @@ async def test_vacancy_actor_never_asks_for_more_than_five(monkeypatch, asked):
     transport = MagicMock(return_value=[])
     monkeypatch.setattr(scraper, "_real_run_actor", transport)
     await scraper.search_vacancies("java", max_results=asked)
-    assert transport.call_args.args[1]["maxResults"] == min(asked, 5)
+    assert transport.call_args.args[1]["maxResults"] == scraper.ACTOR_WINDOW
     await scraper.search_resumes(["java"], max_results=asked)
-    assert transport.call_args.args[1]["maxResults"] == min(asked, scraper.settings.scraper_max_limit)
+    assert transport.call_args.args[1]["maxResults"] == scraper.ACTOR_WINDOW
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_vacancy_override_above_five_is_clamped_before_the_run(monkeypatch):
+async def test_vacancy_override_above_the_window_is_clamped_before_the_run(monkeypatch):
     monkeypatch.setattr(scraper.settings, "use_stubs", False)
     monkeypatch.setattr(scraper.settings, "apify_token", "test-only-token")
     monkeypatch.setattr(scraper.settings, "apify_vacancy_actor", "test-only-vacancy-actor")
@@ -88,13 +92,13 @@ async def test_vacancy_override_above_five_is_clamped_before_the_run(monkeypatch
     transport = MagicMock(return_value=[])
     monkeypatch.setattr(scraper, "_real_run_actor", transport)
     await scraper.search_vacancies("java", max_results=None)
-    assert transport.call_args.args[1]["maxResults"] == 5
+    assert transport.call_args.args[1]["maxResults"] == scraper.ACTOR_WINDOW
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_vacancy_dataset_read_is_capped_to_five(monkeypatch):
-    """Layer 3 end-to-end: even the dataset read never exceeds 5 items."""
+async def test_vacancy_dataset_read_matches_the_window(monkeypatch):
+    """Layer 3 end-to-end: the dataset read limit is the window that was sent, not 5 or 10."""
     import apify_client
 
     client = MagicMock()
@@ -108,16 +112,21 @@ async def test_vacancy_dataset_read_is_capped_to_five(monkeypatch):
     items = await scraper.search_vacancies("java", max_results=10)
     assert items == []
     read = client.dataset.return_value.list_items.call_args.kwargs
-    assert read["limit"] == 5 and read["timeout"] == timedelta(seconds=60)
-    # The actor input that produced this read was capped too.
-    assert client.actor.return_value.call.call_args.kwargs["run_input"]["maxResults"] == 5
+    assert read["limit"] == scraper.ACTOR_WINDOW and read["timeout"] == timedelta(seconds=60)
+    # The read limit and the actor input are the same value: the widened listing cannot shrink.
+    assert client.actor.return_value.call.call_args.kwargs["run_input"]["maxResults"] == read["limit"]
 
 
 @pytest.mark.unit
 def test_vacancy_ceiling_is_five_and_resume_ceiling_is_ten():
     assert scraper.VACANCY_MAX_RESULTS == 5
     assert scraper.settings.scraper_max_limit == 10
-    assert scraper.cap_results(10) == 10  # resume path untouched
+    assert scraper.cap_results(10) == 10  # stub pool sizing stays on the old plan
+    # The approved delivery window is wider than both plan limits, on purpose: cap_results and
+    # scraper_max_limit no longer sit in the real request path (only in the offline stub).
+    assert scraper.ACTOR_WINDOW == 15 > scraper.settings.scraper_max_limit >= scraper.VACANCY_MAX_RESULTS
+    assert scraper.actor_window({"maxResults": 99}) == scraper.actor_window({}) == scraper.ACTOR_WINDOW
+    assert scraper.actor_window({"maxResults": 4}) == 4  # an override may still lower it
 
 
 @pytest.mark.unit
@@ -139,13 +148,15 @@ async def test_actor_payloads_use_schema_fields(monkeypatch, kind):
     if kind == "cv":
         await scraper.search_resumes(["python", "docker"], max_results=3)
         payload = transport.call_args.args[1]
-        # Exactly one ranked term ("python"), never the joined skill list.
+        # Exactly one ranked term ("python"), never the joined skill list; the asked
+        # max_results (3) bounds new rows, the payload carries the window.
         assert payload == {"keywords": "python", "period": "All",
-                           "maxResults": 3, "fetchDetail": True}
+                           "maxResults": scraper.ACTOR_WINDOW, "fetchDetail": True}
     else:
         await scraper.search_vacancies("java developer", max_results=3)
         payload = transport.call_args.args[1]
-        assert payload == {"query": "java developer", "maxResults": 3, "includeDetails": True}
+        assert payload == {"query": "java developer", "maxResults": scraper.ACTOR_WINDOW,
+                           "includeDetails": True}
     assert "search" not in payload and "limit" not in payload
     # The CV-side period widening must not leak into the vacancy actor input.
     assert ("period" in payload) == (kind == "cv")
@@ -284,8 +295,8 @@ def test_vacancy_search_creates_api_rows(api, make_user, db, client, real_mode):
     listing = api(user).get("/api/vacancies").json()["vacancies"]
     assert [v["source_url"] for v in listing if v["id"] == vacancy["id"]] == [ACTOR_VACANCY["portalUrl"]]
 
-    # max_results reaches the actor payload unchanged.
-    assert real_mode.call_args.args[1]["maxResults"] == 5
+    # The actor is asked for the delivery window, not for max_results (5).
+    assert real_mode.call_args.args[1]["maxResults"] == scraper.ACTOR_WINDOW
 
 
 @pytest.mark.integration
@@ -370,7 +381,7 @@ def test_vacancy_search_empty_result_is_honest(api, make_user, db, real_mode):
     res = api(user).post("/api/vacancies/search", params={"query": "obscure"})
     assert res.status_code == 200
     body = res.json()
-    assert body == {"created": [], "skipped": [], "failed": [], "message": "Вакансій не знайдено"}
+    assert body == {"found": 0, "created": [], "skipped": [], "failed": [], "message": "Вакансій не знайдено"}
     assert db.fetchval("SELECT count(*) FROM vacancies WHERE user_id=$1", user["id"]) == 0
 
 
@@ -416,8 +427,13 @@ def test_vacancy_search_never_returns_more_than_five(api, make_user, db, real_mo
     assert len(body["created"]) == 5
     assert len(body["created"]) + len(body["skipped"]) + len(body["failed"]) == 5
     assert db.fetchval("SELECT count(*) FROM vacancies WHERE user_id=$1", user["id"]) == 5
-    # The actor was still asked for exactly 5, so no extra pages were scraped.
-    assert real_mode.call_args.args[1]["maxResults"] == 5
+    # The window (15) is what goes out to the actor - that is the whole point of the change -
+    # but the run stops at the 5th NEW vacancy: items job-5..job-8 are never handled, so they
+    # are absent from found and from the database.
+    assert real_mode.call_args.args[1]["maxResults"] == scraper.ACTOR_WINDOW
+    assert body["found"] == 5
+    assert db.fetchval("SELECT count(*) FROM vacancies WHERE user_id=$1 AND external_id "
+                       "IN ('job-5','job-6','job-7','job-8')", user["id"]) == 0
 
 
 @pytest.mark.integration

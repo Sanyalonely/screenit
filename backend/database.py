@@ -413,14 +413,22 @@ async def get_candidate_by_external_id(
     return _candidate_row(row)
 
 
-async def list_candidates(user_id: int, status: str | None = None) -> list[dict[str, Any]]:
+async def list_candidates(
+    user_id: int, status: str | None = None, source: str | None = None,
+) -> list[dict[str, Any]]:
+    """The user's candidates, newest first, with optional status and source filters.
+
+    Both filters combine when given; omitted filters keep the old unfiltered behaviour.
+    """
+    conditions = ["user_id = $1"]
+    args: list[Any] = [user_id]
+    for column, value in (("status", status), ("source", source)):
+        if value is not None:
+            args.append(value)
+            conditions.append(f"{column} = ${len(args)}")
+    sql = f"SELECT * FROM candidates WHERE {' AND '.join(conditions)} ORDER BY created_at DESC"
     async with get_pool().acquire() as conn:
-        if status:
-            rows = await conn.fetch(
-                "SELECT * FROM candidates WHERE user_id = $1 AND status = $2 ORDER BY created_at DESC", user_id, status,
-            )
-        else:
-            rows = await conn.fetch("SELECT * FROM candidates WHERE user_id = $1 ORDER BY created_at DESC", user_id)
+        rows = await conn.fetch(sql, *args)
     return [_candidate_row(r) for r in rows]
 
 

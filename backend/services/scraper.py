@@ -28,25 +28,40 @@ def cap_results(max_results: int | None) -> int:
     return min(max_results, settings.scraper_max_limit)
 
 
-# Product rule: a vacancy search returns at most 5 items, while resumes keep the
-# 5/10 default-and-max plan. Applied on every vacancy layer (endpoint, actor input,
-# dataset read), so an APIFY_VACANCY_INPUT override cannot raise it.
+# Product rule: a search never CREATES more than 5 vacancies, while resumes keep the
+# 5/10 default-and-max plan. This is the per-run budget of new rows, enforced in the
+# endpoints (main.py) - it no longer bounds what the actor is asked to scrape.
 VACANCY_MAX_RESULTS = 5
 
+# Product rule for the delivery window (2026-12-24): robota.ua always starts the listing
+# at the same first entries, so asking the actor for exactly max_results items makes every
+# repeat search return the same already-saved rows. A paid experiment proved a window of 15
+# yields fresh entries on both actors, so one fixed window is sent as maxResults and read
+# back from the dataset, while max_results keeps its meaning of "how many NEW results to
+# return". The window is a hard ceiling: an APIFY_CV_INPUT / APIFY_VACANCY_INPUT override
+# may lower maxResults, never raise it above the window.
+ACTOR_WINDOW = 15
 
-def _clamp_actor_limit(run_input: dict[str, Any], ceiling: int | None = None) -> int:
-    """Force the actor-side result cap after APIFY_*_INPUT overrides are merged.
 
-    maxResults is the field that bounds how many pages the actor scrapes, so an
-    environment override must never raise it above scraper_max_limit (or above the
-    stricter per-kind ceiling). The same value is what _real_run_actor later reads
-    back from the dataset, so one clamp covers both the run and the read. Anything
-    non-integer or non-positive falls back to the capped default limit.
+def actor_window(run_input: Any) -> int:
+    """The single value shared by the actor payload maxResults and the dataset read limit.
+
+    Anything non-integer, non-positive or missing falls back to the full window: a broken
+    override must not silently shrink the run back to the old five-item behaviour.
     """
-    value = run_input.get("maxResults")
-    limit = cap_results(value if type(value) is int else None)
-    if ceiling is not None:
-        limit = min(limit, ceiling)
+    value = run_input.get("maxResults") if isinstance(run_input, dict) else None
+    return min(value, ACTOR_WINDOW) if type(value) is int and value > 0 else ACTOR_WINDOW
+
+
+def _clamp_actor_limit(run_input: dict[str, Any]) -> int:
+    """Force the actor-side delivery window after APIFY_*_INPUT overrides are merged.
+
+    maxResults is the field that bounds how many pages the actor scrapes, so the same
+    clamped value is what _real_run_actor later reads back from the dataset - one window
+    covers both the run and the read, and cap_results/scraper_max_limit stay out of the
+    real request path (they still size the offline stub pool).
+    """
+    limit = actor_window(run_input)
     run_input["maxResults"] = limit
     return limit
 
@@ -56,7 +71,7 @@ def _clamp_actor_limit(run_input: dict[str, Any], ceiling: int | None = None) ->
 # publicly visible CVs. Exactly ONE term goes out, picked by _pick_cv_keyword, and the
 # actor's default ThreeMonths posting window is widened to the whole archive.
 # APIFY_CV_INPUT is merged after these defaults, so an operator can still override both;
-# maxResults stays under the plan ceiling (5 default / 10 max) via _clamp_actor_limit.
+# maxResults is the fixed delivery window (ACTOR_WINDOW) via _clamp_actor_limit.
 CV_SEARCH_PERIOD = "All"
 
 # Ranked vocabularies for picking that one term: the earlier an entry sits, the more it
@@ -137,21 +152,24 @@ async def search_resumes(skills: list[str], max_results: int | None = 5,
     for the item shape, which mirrors real Robota.ua scraper output).
 
     `title` (a vacancy title or the source resume heading) only steers which single term
-    is sent in real mode; the offline stub keeps matching on the full skill list."""
-    limit = cap_results(max_results)
+    is sent in real mode; the offline stub keeps matching on the full skill list.
+    Real mode asks the actor for ACTOR_WINDOW items, never for max_results: the caller
+    stops as soon as it has max_results NEW candidates and needs the rest to look past
+    rows this user already saved."""
     if settings.use_stubs:
         if _fail_simulated("STUB_FAIL_APIFY"):
             raise ServiceError("Apify недоступний (імітація збою STUB_FAIL_APIFY)")
-        return await asyncio.to_thread(_stub_search, skills, limit)
+        # The offline pool has no listing to look past, so it keeps the old plan sizing.
+        return await asyncio.to_thread(_stub_search, skills, cap_results(max_results))
     if not settings.apify_cv_actor.strip():
         raise ServiceError("Не налаштовано APIFY_CV_ACTOR (SCRAPER-ID) для пошуку резюме")
     # Field names follow the actor's published input schema (APIFY_CV_ACTOR):
     # keywords:string, period:enum, maxResults:integer, fetchDetail:boolean.
     # keywords carries exactly one ranked term, never a list of skills.
     run_input = {"keywords": _pick_cv_keyword(skills, title), "period": CV_SEARCH_PERIOD,
-                 "maxResults": limit, "fetchDetail": True}
+                 "maxResults": ACTOR_WINDOW, "fetchDetail": True}
     run_input.update(settings.apify_cv_input)
-    # Resumes keep the plan ceiling (scraper_max_limit), no vacancy clamp here.
+    # The window is the ceiling: an override may lower maxResults but never raise it.
     _clamp_actor_limit(run_input)
     return await asyncio.to_thread(_real_run_actor, settings.apify_cv_actor, run_input)
 
@@ -435,9 +453,10 @@ async def search_vacancies(query: str, max_results: int | None = 5) -> list[dict
 
     Real mode never falls back to the stub pool: an unconfigured vacancy actor is
     a configuration error, not a licence to show demo vacancies as search results.
-    A vacancy search is capped at VACANCY_MAX_RESULTS (5) on every layer: the
-    returned list, the actor input (maxResults) and the dataset read, which reuses
-    that same maxResults value. Resumes keep the 5/10 plan and are untouched.
+    Real mode scrapes and reads back the fixed ACTOR_WINDOW (15), because VACANCY_MAX_RESULTS
+    (5) is now the budget of NEW vacancies the endpoint may create, not the size of the
+    listing the actor walks - a repeat search has to look past the rows already saved.
+    The offline pool keeps the old min(max_results, 5) sizing.
     """
     limit = min(cap_results(max_results), VACANCY_MAX_RESULTS)
     if settings.use_stubs:
@@ -450,9 +469,9 @@ async def search_vacancies(query: str, max_results: int | None = 5) -> list[dict
         raise ServiceError("Не налаштовано APIFY_TOKEN (Apify-API) для пошуку вакансій")
     # Field names follow the vacancy actor's published input schema:
     # query:string, maxResults:integer, includeDetails:boolean.
-    run_input = {"query": query, "maxResults": limit, "includeDetails": True}
+    run_input = {"query": query, "maxResults": ACTOR_WINDOW, "includeDetails": True}
     run_input.update(settings.apify_vacancy_input)
-    _clamp_actor_limit(run_input, VACANCY_MAX_RESULTS)
+    _clamp_actor_limit(run_input)
     return await asyncio.to_thread(_real_run_actor, settings.apify_vacancy_actor, run_input)
 
 
@@ -485,7 +504,9 @@ def _real_run_actor(actor_id: str, run_input: dict[str, Any]) -> list[dict[str, 
         if not isinstance(dataset_id, str) or not dataset_id:
             raise ServiceError("Apify не повернув ідентифікатор набору даних")
         return list(client.dataset(dataset_id).list_items(
-            limit=cap_results(run_input.get("maxResults") if isinstance(run_input, dict) else None),
+            # Read back exactly the window that was sent, so the dataset limit can never
+            # become the place where a widened listing silently shrinks again.
+            limit=actor_window(run_input),
             timeout=timedelta(seconds=60),
         ).items)
     except ServiceError:

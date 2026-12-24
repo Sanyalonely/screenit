@@ -293,9 +293,14 @@ async def search_similar_resumes(
     if not isinstance(items, list):
         raise HTTPException(502, "Apify повернув некоректний результат пошуку")
 
+    # The actor answers with a delivery window, not a result page: every item is handled in
+    # actor order until max_results NEW resumes exist, so already-saved rows are stepped
+    # over instead of ending the run. Items past the stop point are neither handled nor counted.
     result = SearchResumesResult(source_candidate_id=candidate_id)
     reasons: dict[str, int] = {}
-    for item in items[:max_results]:
+    for item in items:
+        if len(result.created) >= max_results:
+            break
         external_id = scraper.resume_external_id(item)
         if not settings.use_stubs and external_id is None:
             _log_search_failure("bad_item", reasons)
@@ -331,6 +336,10 @@ async def search_similar_resumes(
                 result.skipped.append(SearchResumeIssue(external_id=external_id, detail=DUPLICATE_RESUME))
             else:
                 result.created.append(candidate)
+
+    # Every handled item lands in exactly one bucket, so this sum is the number of items the
+    # run really processed - never the size of the actor window it was given.
+    result.found = len(result.created) + len(result.skipped) + len(result.failed)
 
     if not items:
         result.message = "Схожих резюме не знайдено"
@@ -534,10 +543,17 @@ async def search_resumes_for_vacancy(
     if not isinstance(items, list):
         raise HTTPException(502, "Apify повернув некоректний результат пошуку")
 
+    # The whole delivery window is walked in actor order and the run stops as soon as
+    # max_results NEW candidates are queued, so a repeat search keeps looking past the rows
+    # this user already saved. found counts only the items handled before that stop point.
     seen_candidates: set[int] = set()
     reasons: dict[str, int] = {}
     saved_count = duplicate_count = 0
-    for item in items[:max_results]:
+    processed_count = known_items = new_queued = 0
+    for item in items:
+        if new_queued >= max_results:
+            break
+        processed_count += 1
         external_id = scraper.resume_external_id(item)
         if external_id is None:
             _log_search_failure("bad_item", reasons)
@@ -567,15 +583,23 @@ async def search_resumes_for_vacancy(
             row = await database.get_candidate_by_external_id(user.id, "api", external_id)
             if row is None and file_hash is not None:
                 row = await database.get_candidate_by_hash(file_hash, user.id)
+            known = row is not None
             if row is None:
                 saved = await _persist_found_resume(content, filename, user.id, item=item)
                 saved_count += int(saved is not None)
                 duplicate_count += int(saved is None)
+                # No row from this call means the transaction hit a duplicate: that
+                # candidate was already saved before this run.
+                known = saved is None
                 row = saved.model_dump() if saved is not None else await database.get_candidate_by_external_id(user.id, "api", external_id)
                 if row is None and file_hash is not None:
                     row = await database.get_candidate_by_hash(file_hash, user.id)
             else:
                 duplicate_count += 1
+            if known:
+                # Counted before the queue filters below: an already-saved row can be pending,
+                # decided, or hidden behind another external id and still have been known.
+                known_items += 1
             if row is None and content is None and await database.content_hash_exists(
                 user.id, scraper.normalize_resume_metadata(item)["content_hash"],
             ):
@@ -597,7 +621,10 @@ async def search_resumes_for_vacancy(
                 ai_summary=screening.ai_summary,
                 matched=screening.matched or [], missing=screening.missing or [],
                 match_percent=screening.match_percent, required_total=screening.required_total,
+                already_saved=known,
             ))
+            if not known:
+                new_queued += 1
             continue
         except HTTPException as exc:
             # Only the shared comparison helper raises these sanitized API errors.
@@ -613,16 +640,25 @@ async def search_resumes_for_vacancy(
         if candidate_id is not None and candidate_id not in result.failed_candidate_ids:
             result.failed_candidate_ids.append(candidate_id)
 
-    result.queue.sort(key=lambda entry: (-entry.match_score, entry.candidate.id))
+    # Queue contract: NEW candidates first in actor order (every one of them is inside the
+    # budget by construction), then the already-known pending ones in actor order while there
+    # is room, and never more than max_results entries.
+    fresh = [entry for entry in result.queue if not entry.already_saved]
+    result.queue[:] = (fresh + [entry for entry in result.queue if entry.already_saved])[:max_results]
+    result.found = processed_count
+    result.known = known_items
+    new_count = sum(1 for entry in result.queue if not entry.already_saved)
+    known_count = len(result.queue) - new_count
     if result.failed:
         result.message = ("Пошук завершено частково: деякі резюме не вдалося обробити"
                           if result.queue else "Не вдалося обробити знайдені резюме")
     elif result.queue:
-        result.message = "Пошук завершено, чергу кандидатів сформовано"
+        result.message = ("Нових кандидатів не знайдено — усі знайдені вже збережені"
+                          if not new_count else "Пошук завершено, чергу кандидатів сформовано")
     else:
         result.message = "Резюме не знайдено" if not items else "Немає кандидатів, які очікують на розгляд"
-    logger.info("vacancy resume search saved=%d dup=%d failed=%d reasons=%s",
-                saved_count, duplicate_count, len(result.failed), reasons)
+    logger.info("vacancy resume search saved=%d dup=%d failed=%d new=%d known=%d reasons=%s",
+                saved_count, duplicate_count, len(result.failed), new_count, known_count, reasons)
     return result
 
 
@@ -758,9 +794,11 @@ async def stats(user: AuthenticatedUser) -> StatsResult:
 async def candidates_list(
     user: AuthenticatedUser,
     status: Annotated[Literal["pending", "accepted", "rejected"] | None, Query()] = None,
+    source: Annotated[Literal["upload", "api"] | None, Query()] = None,
 ) -> CandidatesResult:
+    """Candidates newest first; `source` lets the UI list only uploaded resumes."""
     try:
-        return CandidatesResult(candidates=await database.list_candidates(user.id, status))
+        return CandidatesResult(candidates=await database.list_candidates(user.id, status, source))
     except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError, ValueError, TypeError) as exc:
         raise HTTPException(500, "Не вдалося отримати список кандидатів") from exc
 
@@ -942,8 +980,10 @@ async def search_vacancies_endpoint(
     A misconfigured or unreachable provider is a 502 with our own message, never a
     silent fall back to demo vacancies. Repeated results dedup on
     (user_id, source, external_id) and count as skipped. At most
-    scraper.VACANCY_MAX_RESULTS (5) vacancies are ever processed and returned;
-    scraper.search_vacancies applies the same ceiling to the actor input.
+    min(max_results, scraper.VACANCY_MAX_RESULTS) (5) NEW vacancies are created and returned;
+    the actor itself is asked for scraper.ACTOR_WINDOW (15) items and every one of them is
+    processed in actor order until that many new rows exist, so a repeat search does not keep
+    returning the same saved vacancies.
     """
     try:
         items = await scraper.search_vacancies(query, max_results=max_results)
@@ -955,9 +995,15 @@ async def search_vacancies_endpoint(
     if not isinstance(items, list):
         raise HTTPException(502, "Apify повернув некоректний результат пошуку")
 
+    # Same window rule as the resume searches: the actor window is walked in actor order and
+    # the run stops as soon as min(max_results, VACANCY_MAX_RESULTS) NEW vacancies exist, so
+    # rows this user already saved do not use up the budget.
+    new_budget = min(max_results, scraper.VACANCY_MAX_RESULTS)
     result = SearchVacanciesResult()
     reasons: dict[str, int] = {}
-    for item in items[:min(max_results, scraper.VACANCY_MAX_RESULTS)]:
+    for item in items:
+        if len(result.created) >= new_budget:
+            break
         vacancy_data = scraper.normalize_vacancy(item)
         external_id = vacancy_data["external_id"]
         if not settings.use_stubs and external_id is None:
@@ -988,6 +1034,9 @@ async def search_vacancies_endpoint(
                 result.skipped.append(SearchResumeIssue(external_id=external_id, detail=DUPLICATE_VACANCY))
             else:
                 result.created.append(Vacancy.model_validate(vacancy))
+
+    # One bucket per handled item, so the sum is exactly what this run processed.
+    result.found = len(result.created) + len(result.skipped) + len(result.failed)
 
     if not items:
         result.message = "Вакансій не знайдено"

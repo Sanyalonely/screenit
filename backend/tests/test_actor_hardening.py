@@ -129,13 +129,14 @@ async def test_actor_input_shallow_override(monkeypatch, kind):
         await scraper.search_resumes(["python", "docker"], max_results=2)
         # Only the single ranked term ("python") is sent, never the whole skill list.
         expected = {"keywords": "python", "period": "All", "fetchDetail": True, **override}
-        # Resumes keep the plan ceiling of 10.
-        expected["maxResults"] = settings.scraper_max_limit
+        # Both kinds get the same fixed delivery window: maxResults no longer follows
+        # max_results, it is the listing the actor has to walk to find NEW rows.
+        expected["maxResults"] = scraper.ACTOR_WINDOW
     else:
         await scraper.search_vacancies("python", max_results=2)
         expected = {"query": "python", "includeDetails": True, **override}
-        # Vacancies are capped harder: an override can never ask for more than 5.
-        expected["maxResults"] = scraper.VACANCY_MAX_RESULTS
+        # The vacancy ceiling (5) now bounds created rows in the endpoint, not the actor input.
+        expected["maxResults"] = scraper.ACTOR_WINDOW
     transport.assert_called_once_with("test-only-actor", expected)
     assert getattr(settings, attribute) == override
 
@@ -180,7 +181,7 @@ async def test_search_resumes_still_accepts_two_positional_arguments(monkeypatch
     transport = cv_transport(monkeypatch)
     await scraper.search_resumes(["java", "spring"], 3)
     assert transport.call_args.args[1] == {"keywords": "java", "period": "All",
-                                           "maxResults": 3, "fetchDetail": True}
+                                           "maxResults": scraper.ACTOR_WINDOW, "fetchDetail": True}
 
 
 @pytest.mark.unit
@@ -239,7 +240,7 @@ async def test_resume_search_widens_the_actor_period(monkeypatch):
     await scraper.search_resumes(["python"], max_results=5)
     payload = transport.call_args.args[1]
     assert payload["period"] == scraper.CV_SEARCH_PERIOD == "All"
-    assert payload["maxResults"] == 5 and payload["fetchDetail"] is True
+    assert payload["maxResults"] == scraper.ACTOR_WINDOW and payload["fetchDetail"] is True
 
 
 @pytest.mark.unit
@@ -256,8 +257,8 @@ async def test_cv_input_override_wins_over_period_and_keywords(monkeypatch):
     await scraper.search_resumes(["python", "docker", "redis", "kafka", "sql"], max_results=3)
     sent = transport.call_args.args[1]
     assert sent["keywords"] == "fastapi" and sent["period"] == "Week"
-    # maxResults stays under the plan ceiling even when the override asks for more.
-    assert sent["maxResults"] == settings.scraper_max_limit
+    # The window is the ceiling even when the override asks for more than the window.
+    assert sent["maxResults"] == scraper.ACTOR_WINDOW
 
 
 @pytest.mark.unit
@@ -265,7 +266,11 @@ async def test_cv_input_override_wins_over_period_and_keywords(monkeypatch):
 @pytest.mark.parametrize("kind", ["cv", "vacancy"])
 @pytest.mark.parametrize("junk", ["100", None, 0, -5, True, 1.5])
 async def test_actor_max_results_override_is_always_capped(monkeypatch, kind, junk):
-    """An override can lower maxResults, never raise or blank it."""
+    """An override can lower maxResults, never raise it above the window or blank it out.
+
+    A junk value falls back to the full window on purpose: silently shrinking the listing
+    is exactly the repeat-search bug this window exists to fix.
+    """
     monkeypatch.setattr(settings, "use_stubs", False)
     monkeypatch.setattr(settings, "apify_token", "test-only-token")
     monkeypatch.setattr(settings, "apify_cv_actor" if kind == "cv" else "apify_vacancy_actor", "test-only-actor")
@@ -277,7 +282,27 @@ async def test_actor_max_results_override_is_always_capped(monkeypatch, kind, ju
     else:
         await scraper.search_vacancies("python", max_results=2)
     sent = transport.call_args.args[1]
-    assert sent["maxResults"] == settings.scraper_default_limit
+    assert sent["maxResults"] == scraper.ACTOR_WINDOW
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind, asked", [("cv", 2), ("vacancy", 5)])
+@pytest.mark.parametrize("override", [1, 3, scraper.ACTOR_WINDOW, 99])
+async def test_actor_window_is_the_only_ceiling_of_max_results(monkeypatch, kind, asked, override):
+    """Exactly two values can appear: the operator's smaller override, or the window."""
+    monkeypatch.setattr(settings, "use_stubs", False)
+    monkeypatch.setattr(settings, "apify_token", "test-only-token")
+    monkeypatch.setattr(settings, "apify_cv_actor" if kind == "cv" else "apify_vacancy_actor", "test-only-actor")
+    monkeypatch.setattr(settings, "apify_cv_input" if kind == "cv" else "apify_vacancy_input",
+                        {"maxResults": override})
+    transport = MagicMock(return_value=[])
+    monkeypatch.setattr(scraper, "_real_run_actor", transport)
+    if kind == "cv":
+        await scraper.search_resumes(["python"], max_results=asked)
+    else:
+        await scraper.search_vacancies("python", max_results=asked)
+    assert transport.call_args.args[1]["maxResults"] == min(override, scraper.ACTOR_WINDOW)
 
 
 @pytest.mark.unit
@@ -329,6 +354,16 @@ def test_llm_wrapped_json_still_rejects_incomplete(reason):
         ai_service.parse_completion(completion('prefix {"match_score":42,"ai_summary":"Огляд"}', reason))
 
 
+def search_log(kind, saved, dup, failed, reasons, new=None, known=None):
+    """Exact counter part of a search run's logger.info line.
+
+    Only the vacancy resume-search reports the new/known split of its queue, so the
+    expected text depends on which endpoint ran.
+    """
+    counters = f" new={new} known={known}" if kind == "vacancy" else ""
+    return f"saved={saved} dup={dup} failed={failed}{counters} reasons={reasons}"
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("kind", ["similar", "vacancy"])
 @pytest.mark.parametrize("has_file", [None, True])
@@ -363,8 +398,8 @@ def test_real_actor_degrades_to_text_and_dedups(api, make_user, db, monkeypatch,
     assert llm.call_count == 1
     assert db.fetchval("SELECT count(*) FROM candidates WHERE user_id=$1 AND source='api'", user["id"]) == 1
     download.assert_not_called()
-    assert "saved=1 dup=0 failed=0 reasons={}" in caplog.text
-    assert "saved=0 dup=1 failed=0 reasons={}" in caplog.text
+    assert search_log(kind, 1, 0, 0, "{}", new=1, known=0) in caplog.text
+    assert search_log(kind, 0, 1, 0, "{}", new=0, known=0) in caplog.text
 
 
 @pytest.mark.integration
@@ -387,7 +422,7 @@ def test_real_actor_without_file_or_text_is_explicit_failure(api, make_user, db,
     body = response.json()
     assert len(body["failed"]) == 1 and "немає файлу і немає тексту" in body["failed"][0]["detail"]
     assert "reason=no_file_no_text" in caplog.text
-    assert "failed=1 reasons={'no_file_no_text': 1}" in caplog.text
+    assert search_log(kind, 0, 0, 1, "{'no_file_no_text': 1}", new=0, known=0) in caplog.text
     assert db.fetchval("SELECT count(*) FROM candidates WHERE user_id=$1 AND source='api'", user["id"]) == 0
     download.assert_not_called()
     llm.assert_not_called()
@@ -405,7 +440,8 @@ def test_bad_real_actor_items_are_logged(api, make_user, monkeypatch, caplog, ki
             else f"/api/vacancies/{reference['id']}/resume-search")
     response = api(user).post(path)
     assert response.status_code == 200 and len(response.json()["failed"]) == 1
-    assert "reason=bad_item" in caplog.text and "failed=1 reasons={'bad_item': 1}" in caplog.text
+    assert "reason=bad_item" in caplog.text
+    assert search_log(kind, 0, 0, 1, "{'bad_item': 1}", new=0, known=0) in caplog.text
 
 
 @pytest.mark.integration
@@ -435,7 +471,7 @@ def test_search_failure_diagnostics_hide_exception_details(api, make_user, monke
     assert len(warnings) == 1 and warnings[0].getMessage() == f"resume search reason={reason}"
     assert bool(warnings[0].exc_info) is (reason != "bad_pdf")
     assert marker not in caplog.text and "TEST-ONLY-CHAIN-DETAIL" not in caplog.text
-    assert f"failed=1 reasons={{'{reason}': 1}}" in caplog.text
+    assert search_log(kind, 0, 0, 1, f"{{'{reason}': 1}}", new=0, known=0) in caplog.text
 
 
 @pytest.mark.integration

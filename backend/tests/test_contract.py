@@ -76,7 +76,10 @@ def test_search_result_contract(api, make_user):
     body = api(user).post(f"/api/resumes/{cand['id']}/similar-search", params={"max_results": 2}).json()
     parsed = SearchResumesResult.model_validate(body)
     assert parsed.source_candidate_id == cand["id"]
-    assert set(body) == {"source_candidate_id", "created", "skipped", "failed", "message"}
+    assert set(body) == {"source_candidate_id", "found", "created", "skipped", "failed", "message"}
+    # found counts exactly the processed items, and each of them lands in one bucket
+    assert type(body["found"]) is int and body["found"] >= 0
+    assert body["found"] == len(parsed.created) + len(parsed.skipped) + len(parsed.failed)
     for issue in parsed.failed + parsed.skipped:
         assert isinstance(issue.detail, str) and issue.detail
 
@@ -88,12 +91,18 @@ def test_vacancy_search_result_contract(api, make_user):
     body = api(user).post(f"/api/vacancies/{vac['id']}/resume-search", params={"max_results": 2}).json()
     parsed = VacancyResumeSearchResult.model_validate(body)
     assert parsed.queue and parsed.vacancy.id == vac["id"]
-    assert set(body) == {"vacancy", "queue", "failed_candidate_ids", "message", "failed"}
+    assert set(body) == {"vacancy", "found", "known", "queue", "failed_candidate_ids", "message", "failed"}
+    assert type(body["found"]) is int and body["found"] >= len(parsed.queue)
+    # The queue never exceeds the asked budget and a first search knows nothing yet.
+    assert len(parsed.queue) <= 2
+    assert type(body["known"]) is int and body["known"] == 0
     entry = body["queue"][0]
     assert set(entry) == {
         "candidate", "match_score", "ai_summary",
-        "matched", "missing", "match_percent", "required_total",
+        "matched", "missing", "match_percent", "required_total", "already_saved",
     }
+    # First search for this user: every queued candidate was created by this run.
+    assert [e["already_saved"] for e in body["queue"]] == [False] * len(body["queue"])
 
 
 def test_list_envelopes(api, make_user):

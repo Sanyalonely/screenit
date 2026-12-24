@@ -130,6 +130,9 @@ class QueuedCandidate(BaseModel):
     missing: list[str] = Field(default_factory=list)
     match_percent: Optional[int] = Field(None, ge=0, le=100)
     required_total: int = Field(ge=0)
+    # True when this row already existed before the search run (it was re-queued,
+    # not created), so the UI can tell "found again" apart from "new candidate".
+    already_saved: bool = False
 
 
 class ResumeUploadResult(BaseModel):
@@ -144,6 +147,10 @@ class SearchResumeIssue(BaseModel):
 
 class SearchResumesResult(BaseModel):
     source_candidate_id: int
+    # How many actor items this run actually processed: it walks the delivery window in
+    # actor order and stops once max_results NEW ones exist. Always exactly
+    # created + skipped + failed, so "Знайдено N · нових M" stays honest.
+    found: int = Field(default=0, ge=0)
     created: list[Candidate] = Field(default_factory=list)
     skipped: list[SearchResumeIssue] = Field(default_factory=list)
     failed: list[SearchResumeIssue] = Field(default_factory=list)
@@ -160,9 +167,17 @@ class VacancyUploadResult(BaseModel):
 
 class VacancyResumeSearchResult(VacancyUploadResult):
     failed: list[SearchResumeIssue] = Field(default_factory=list)
+    # Actor items processed by this run; queue entries say separately whether they
+    # are new. VacancyUploadResult (plain upload) intentionally has no such field.
+    found: int = Field(default=0, ge=0)
+    # How many processed items already existed in the database before this run. The queue
+    # only carries pending, non-duplicate rows, so this can be larger than the number of
+    # already_saved=True entries.
+    known: int = Field(default=0, ge=0)
 
 
 class SearchVacanciesResult(BaseModel):
+    found: int = Field(default=0, ge=0)
     created: list[Vacancy] = Field(default_factory=list)
     skipped: list[SearchResumeIssue] = Field(default_factory=list)
     failed: list[SearchResumeIssue] = Field(default_factory=list)

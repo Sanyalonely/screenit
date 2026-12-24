@@ -339,7 +339,7 @@ def test_compare_vacancy_and_reuse(api, make_user, db):
 
 # ------------------------------------------------------- vacancy resume-search --
 
-def test_vacancy_resume_search_builds_sorted_pending_queue(api, make_user, spies):
+def test_vacancy_resume_search_builds_pending_queue_in_actor_order(api, make_user, spies):
     user = make_user("vrs")
     vac = _upload_vacancy(api, user)
     res = api(user).post(f"/api/vacancies/{vac['id']}/resume-search", params={"max_results": 5})
@@ -347,8 +347,12 @@ def test_vacancy_resume_search_builds_sorted_pending_queue(api, make_user, spies
     body = res.json()
     assert body["queue"] and len(body["queue"]) == 5
     assert not body["failed"] and not body["failed_candidate_ids"]
-    scores = [e["match_score"] for e in body["queue"]]
-    assert scores == sorted(scores, reverse=True)
+    # Queue contract: NEW candidates first in listing order (no score sort), so the ids written
+    # by this run appear in increasing order and none of them is marked already_saved.
+    ids = [e["candidate"]["id"] for e in body["queue"]]
+    assert ids == sorted(ids) and len(set(ids)) == len(ids)
+    assert [e["already_saved"] for e in body["queue"]] == [False] * 5
+    assert body["found"] == 5 and body["known"] == 0
     for e in body["queue"]:
         assert 0 <= e["match_score"] <= 100 and e["ai_summary"].strip()
         assert e["candidate"]["source"] == "api" and e["candidate"]["status"] == "pending"

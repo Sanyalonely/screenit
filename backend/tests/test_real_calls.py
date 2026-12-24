@@ -293,8 +293,10 @@ async def test_vacancy_search_real_mode_uses_the_actor(monkeypatch):
     monkeypatch.setattr(scraper, "_real_run_actor", transport)
     items = await scraper.search_vacancies("python", max_results=2)
     assert items == [{"title": "mock vacancy"}]
+    # The asked max_results (2) bounds new rows in the endpoint; the actor gets the window.
     transport.assert_called_once_with(
-        "test-only-vacancy-actor", {"query": "python", "maxResults": 2, "includeDetails": True},
+        "test-only-vacancy-actor",
+        {"query": "python", "maxResults": scraper.ACTOR_WINDOW, "includeDetails": True},
     )
 
 
